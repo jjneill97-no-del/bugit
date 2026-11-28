@@ -786,7 +786,10 @@ const INCOME_FREQUENCIES = {
   one_time: { label: "One-time / ad hoc", perYear: 1 },
 };
 function incomeAnnualAmount(s) {
-  return Number(s.amount) * (INCOME_FREQUENCIES[s.frequency]?.perYear ?? 1);
+  return Number(s.amount);
+}
+function incomePerPaymentAmount(s) {
+  return Number(s.amount) / (INCOME_FREQUENCIES[s.frequency]?.perYear ?? 1);
 }
 function incomeDeductionsPerPayment(s) {
   return Number(s.deduction_401k || 0) + Number(s.deduction_hsa || 0) + Number(s.deduction_other || 0);
@@ -814,7 +817,7 @@ function renderIncomeSources() {
 
   const tr = rows.map((s) => {
     const expanded = state.expandedIncome.has(s.id);
-    const net = Number(s.amount) - incomeDeductionsPerPayment(s);
+    const net = incomePerPaymentAmount(s) - incomeDeductionsPerPayment(s);
     const detailRow = expanded ? `<tr class="income-detail">
       <td></td>
       <td colspan="7">
@@ -840,7 +843,7 @@ function renderIncomeSources() {
     <td><input class="cell" data-table="income_sources" data-id="${s.id}" data-field="next_payment_date" type="date" value="${s.next_payment_date || ""}" style="min-width:140px;" /></td>
     <td><select class="cell" data-table="income_sources" data-id="${s.id}" data-field="pay_type">${Object.entries(INCOME_PAY_TYPES).map(([v, l]) => `<option value="${v}" ${v === s.pay_type ? "selected" : ""}>${l}</option>`).join("")}</select></td>
     <td><select class="cell" data-table="income_sources" data-id="${s.id}" data-field="treatment">${Object.entries(INCOME_TREATMENTS).map(([v, m]) => `<option value="${v}" ${v === s.treatment ? "selected" : ""}>${m.label}</option>`).join("")}</select></td>
-    <td class="num muted">${fmtMoney(incomeAnnualAmount(s))}</td>
+    <td class="num muted">${fmtMoney(incomePerPaymentAmount(s))}</td>
     <td class="row-actions">
       <button class="icon-btn" data-toggle-deductions="${s.id}" title="401k / HSA / other deductions">${expanded ? "▾" : "▸"}</button>
       <button class="icon-btn" data-archive-income="${s.id}" title="Archive">&#128465;</button>
@@ -849,9 +852,9 @@ function renderIncomeSources() {
   }).join("");
   return `
   <div class="card">
-    <h2>Income sources <small>amount is GROSS pay, per payment — your bank deposit will be lower (deductions + tax withholding); click ▸ to log 401k/HSA/other deductions per paycheck</small></h2>
+    <h2>Income sources <small>amount is GROSS annual total — per-payment is calculated from frequency; click ▸ to log 401k/HSA/other deductions per paycheck</small></h2>
     <div style="overflow-x:auto;">
-    <table style="min-width:980px;"><thead><tr><th style="min-width:180px;">Source</th><th class="num" style="min-width:100px;">Amount / payment</th><th style="min-width:140px;">Frequency</th><th style="min-width:140px;">Next payment</th><th style="min-width:150px;">Pay type</th><th style="min-width:160px;">Tax treatment</th><th class="num" style="min-width:90px;">≈ Annual (gross)</th><th></th></tr></thead>
+    <table style="min-width:980px;"><thead><tr><th style="min-width:180px;">Source</th><th class="num" style="min-width:100px;">Annual amount</th><th style="min-width:140px;">Frequency</th><th style="min-width:140px;">Next payment</th><th style="min-width:150px;">Pay type</th><th style="min-width:160px;">Tax treatment</th><th class="num" style="min-width:90px;">≈ Per payment</th><th></th></tr></thead>
     <tbody>${tr || `<tr><td colspan="8" class="empty-hint">No income sources yet.</td></tr>`}</tbody></table>
     </div>
     <button class="btn secondary" id="addIncomeSource" style="margin-top:8px;">+ Add income source</button>
@@ -886,7 +889,7 @@ function wireIncomeSources() {
     const s = state.incomeSources.find((x) => x.id === id);
     if (!s) return;
     const dollarInput = document.getElementById(`ded401k_${id}`);
-    dollarInput.value = (Number(pctInput.value || 0) / 100 * Number(s.amount)).toFixed(2);
+    dollarInput.value = (Number(pctInput.value || 0) / 100 * incomePerPaymentAmount(s)).toFixed(2);
     dollarInput.dispatchEvent(new Event("change"));
   });
   document.querySelectorAll("[data-toggle-deductions]").forEach((b) => b.onclick = () => {

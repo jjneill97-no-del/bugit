@@ -128,7 +128,7 @@ create table if not exists income_sources (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
   name text not null,
-  amount numeric(14,2) not null default 0,  -- per payment, not per year — see frequency
+  amount numeric(14,2) not null default 0,  -- GROSS ANNUAL total — per-payment is amount / frequency's occurrences-per-year
   frequency text not null default 'annual' check (frequency in ('annual','semiannual','quarterly','monthly','biweekly','weekly','one_time')),
   next_payment_date date,
   pay_type text not null default 'regular' check (pay_type in ('regular','bonus')),
