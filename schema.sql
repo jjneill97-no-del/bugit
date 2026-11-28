@@ -1,0 +1,118 @@
+-- Personal Budget & Wealth Tracker — Supabase schema
+-- Run this once in the Supabase SQL Editor (Project > SQL Editor > New query > Run).
+-- Safe to re-run: uses "create table if not exists" / "drop policy if exists".
+
+create extension if not exists pgcrypto;
+
+-- ─────────────────────────────────────────────────────────────────────────
+-- Accounts: checking / savings / investment / debt, each with its own
+-- allocation rule for where new cash should go.
+-- ─────────────────────────────────────────────────────────────────────────
+create table if not exists accounts (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  name text not null,
+  type text not null check (type in ('checking','savings','investment','debt','other')),
+  institution text,
+  balance numeric(14,2) not null default 0,
+  allocation_pct numeric(5,2) not null default 0,       -- % share of leftover cash, split among accounts with pct > 0
+  allocation_fixed numeric(14,2),                        -- optional: fill this $ amount first, before pct split
+  allocation_priority int not null default 0,            -- lower runs first when filling fixed amounts
+  is_archived boolean not null default false,
+  sort_order int not null default 0,
+  created_at timestamptz not null default now()
+);
+
+-- ─────────────────────────────────────────────────────────────────────────
+-- Budget categories: planned monthly amount per income/expense line.
+-- keywords[] drive auto-matching of imported bank transactions.
+-- ─────────────────────────────────────────────────────────────────────────
+create table if not exists budget_categories (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  name text not null,
+  kind text not null check (kind in ('income','expense')),
+  planned_amount numeric(14,2) not null default 0,
+  keywords text[] not null default '{}',
+  is_archived boolean not null default false,
+  sort_order int not null default 0,
+  created_at timestamptz not null default now()
+);
+
+-- ─────────────────────────────────────────────────────────────────────────
+-- Transactions: bank CSV imports (and manual entries), reconciled to a
+-- budget category. amount is signed: positive = income, negative = expense.
+-- ─────────────────────────────────────────────────────────────────────────
+create table if not exists transactions (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  txn_date date not null,
+  month text not null,                                   -- 'YYYY-MM', for fast grouping
+  description text not null,
+  amount numeric(14,2) not null,
+  category_id uuid references budget_categories(id) on delete set null,
+  account_id uuid references accounts(id) on delete set null,
+  source text not null default 'import' check (source in ('import','manual')),
+  created_at timestamptz not null default now()
+);
+
+-- ─────────────────────────────────────────────────────────────────────────
+-- Allocations: a record of each "send leftover cash to accounts" run.
+-- breakdown is {account_id: amount_sent}.
+-- ─────────────────────────────────────────────────────────────────────────
+create table if not exists allocations (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  month text not null,
+  total_allocated numeric(14,2) not null,
+  breakdown jsonb not null default '{}'::jsonb,
+  note text,
+  created_at timestamptz not null default now()
+);
+
+-- ─────────────────────────────────────────────────────────────────────────
+-- Goals: target amount, optionally tracked against a linked account balance.
+-- ─────────────────────────────────────────────────────────────────────────
+create table if not exists goals (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  name text not null,
+  target_amount numeric(14,2) not null,
+  target_date date,
+  linked_account_id uuid references accounts(id) on delete set null,
+  manual_current_amount numeric(14,2),
+  notes text,
+  is_archived boolean not null default false,
+  created_at timestamptz not null default now()
+);
+
+-- ─────────────────────────────────────────────────────────────────────────
+-- Row Level Security — every table is private to the signed-in user who
+-- owns the row. The anon key embedded in the static site can do NOTHING
+-- without a logged-in session.
+-- ─────────────────────────────────────────────────────────────────────────
+alter table accounts enable row level security;
+alter table budget_categories enable row level security;
+alter table transactions enable row level security;
+alter table allocations enable row level security;
+alter table goals enable row level security;
+
+do $$
+declare
+  t text;
+begin
+  for t in select unnest(array['accounts','budget_categories','transactions','allocations','goals'])
+  loop
+    execute format('drop policy if exists "owner_select" on %I', t);
+    execute format('drop policy if exists "owner_insert" on %I', t);
+    execute format('drop policy if exists "owner_update" on %I', t);
+    execute format('drop policy if exists "owner_delete" on %I', t);
+    execute format('create policy "owner_select" on %I for select using (auth.uid() = user_id)', t);
+    execute format('create policy "owner_insert" on %I for insert with check (auth.uid() = user_id)', t);
+    execute format('create policy "owner_update" on %I for update using (auth.uid() = user_id)', t);
+    execute format('create policy "owner_delete" on %I for delete using (auth.uid() = user_id)', t);
+  end loop;
+end $$;
+
+create index if not exists idx_transactions_month on transactions(user_id, month);
+create index if not exists idx_transactions_category on transactions(user_id, category_id);

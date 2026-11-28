@@ -1,0 +1,764 @@
+/* Personal Budget & Wealth Tracker — all app logic. Vanilla JS, no build step. */
+
+const sb = window.supabase.createClient(window.SUPABASE_CONFIG.url, window.SUPABASE_CONFIG.anonKey);
+
+const state = {
+  user: null,
+  accounts: [],
+  categories: [],
+  transactions: [],
+  allocations: [],
+  goals: [],
+  tab: "dashboard",
+  month: currentMonth(),
+  importPreview: null, // { columns, mapping, rows, accountId }
+  charts: {}, // Chart.js instances by canvas id, destroyed before re-render
+};
+
+// ───────────────────────────── utils ─────────────────────────────
+
+function currentMonth() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+function shiftMonth(ym, delta) {
+  const [y, m] = ym.split("-").map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+function monthLabel(ym) {
+  const [y, m] = ym.split("-").map(Number);
+  return new Date(y, m - 1, 1).toLocaleDateString(undefined, { month: "long", year: "numeric" });
+}
+function fmtMoney(n) {
+  n = Number(n) || 0;
+  const neg = n < 0;
+  const s = Math.abs(n).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return (neg ? "-$" : "$") + s;
+}
+function parseMoneyStr(str) {
+  if (str == null) return 0;
+  let s = String(str).trim();
+  if (!s) return 0;
+  let neg = false;
+  if (s.startsWith("(") && s.endsWith(")")) { neg = true; s = s.slice(1, -1); }
+  s = s.replace(/[^0-9.\-]/g, "");
+  let n = parseFloat(s) || 0;
+  if (neg) n = -Math.abs(n);
+  return n;
+}
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function toast(msg, isError) {
+  const el = document.createElement("div");
+  el.className = "toast" + (isError ? " error" : "");
+  el.textContent = msg;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 3200);
+}
+function parseCSV(text) {
+  const rows = [];
+  let row = [], field = "", inQuotes = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inQuotes) {
+      if (c === '"') {
+        if (text[i + 1] === '"') { field += '"'; i++; } else inQuotes = false;
+      } else field += c;
+    } else if (c === '"') inQuotes = true;
+    else if (c === ",") { row.push(field); field = ""; }
+    else if (c === "\n" || c === "\r") {
+      if (c === "\r" && text[i + 1] === "\n") i++;
+      row.push(field); rows.push(row); row = []; field = "";
+    } else field += c;
+  }
+  if (field.length || row.length) { row.push(field); rows.push(row); }
+  return rows.filter((r) => r.some((f) => f.trim() !== ""));
+}
+function guessMapping(headers) {
+  const lower = headers.map((h) => h.toLowerCase().trim());
+  const find = (...names) => lower.findIndex((h) => names.some((n) => h.includes(n)));
+  const mapping = headers.map(() => "ignore");
+  const dateIdx = find("date"); if (dateIdx > -1) mapping[dateIdx] = "date";
+  const descIdx = find("description", "memo", "payee", "name"); if (descIdx > -1) mapping[descIdx] = "description";
+  const amtIdx = find("amount"); if (amtIdx > -1) mapping[amtIdx] = "amount";
+  const debitIdx = find("debit", "withdrawal"); if (debitIdx > -1) mapping[debitIdx] = "debit";
+  const creditIdx = find("credit", "deposit"); if (creditIdx > -1) mapping[creditIdx] = "credit";
+  return mapping;
+}
+function guessCategory(desc) {
+  const d = desc.toLowerCase();
+  for (const c of state.categories.filter((c) => !c.is_archived)) {
+    for (const kw of c.keywords || []) {
+      if (kw && d.includes(kw.toLowerCase())) return c.id;
+    }
+  }
+  return null;
+}
+
+// ───────────────────────────── data access ─────────────────────────────
+
+async function loadAll() {
+  const [acc, cat, txn, alloc, goal] = await Promise.all([
+    sb.from("accounts").select("*").order("sort_order"),
+    sb.from("budget_categories").select("*").order("sort_order"),
+    sb.from("transactions").select("*").order("txn_date", { ascending: false }),
+    sb.from("allocations").select("*").order("created_at", { ascending: false }),
+    sb.from("goals").select("*").order("created_at"),
+  ]);
+  for (const [name, r] of [["accounts", acc], ["categories", cat], ["transactions", txn], ["allocations", alloc], ["goals", goal]]) {
+    if (r.error) { toast(`Load failed (${name}): ${r.error.message}`, true); }
+  }
+  state.accounts = acc.data || [];
+  state.categories = cat.data || [];
+  state.transactions = txn.data || [];
+  state.allocations = alloc.data || [];
+  state.goals = goal.data || [];
+}
+
+async function insertRow(table, row) {
+  const { data, error } = await sb.from(table).insert(row).select().single();
+  if (error) { toast(`Save failed: ${error.message}`, true); return null; }
+  return data;
+}
+async function updateRow(table, id, patch) {
+  const { error } = await sb.from(table).update(patch).eq("id", id);
+  if (error) { toast(`Update failed: ${error.message}`, true); return false; }
+  return true;
+}
+async function deleteRow(table, id) {
+  const { error } = await sb.from(table).delete().eq("id", id);
+  if (error) { toast(`Delete failed: ${error.message}`, true); return false; }
+  return true;
+}
+
+// ───────────────────────────── auth ─────────────────────────────
+
+async function doLogin(email, password) {
+  const { error } = await sb.auth.signInWithPassword({ email, password });
+  if (error) toast(error.message, true);
+}
+async function doSignup(email, password) {
+  const { data, error } = await sb.auth.signUp({ email, password });
+  if (error) { toast(error.message, true); return; }
+  if (data.session) toast("Account created.");
+  else toast("Check your email to confirm your account, then sign in.");
+}
+async function doLogout() {
+  await sb.auth.signOut();
+}
+
+// ───────────────────────────── render shell ─────────────────────────────
+
+function render() {
+  const app = document.getElementById("app");
+  if (!state.user) { app.innerHTML = renderLogin(); wireLogin(); return; }
+  app.innerHTML = `
+    <header class="top">
+      <h1>Budget &amp; Wealth Tracker</h1>
+      <div class="userline">${esc(state.user.email)} <button class="btn secondary" id="logoutBtn">Sign out</button></div>
+    </header>
+    <nav class="tabs">
+      ${tabBtn("dashboard", "Dashboard")}
+      ${tabBtn("budget", "Budget")}
+      ${tabBtn("accounts", "Accounts & Allocation")}
+      ${tabBtn("reconcile", "Reconcile")}
+      ${tabBtn("goals", "Goals")}
+    </nav>
+    <div id="tabContent"></div>
+  `;
+  document.getElementById("logoutBtn").onclick = doLogout;
+  document.querySelectorAll("nav.tabs button").forEach((b) => (b.onclick = () => { state.tab = b.dataset.tab; render(); }));
+  renderTab();
+}
+function tabBtn(id, label) {
+  return `<button data-tab="${id}" class="${state.tab === id ? "active" : ""}">${label}</button>`;
+}
+function renderTab() {
+  const c = document.getElementById("tabContent");
+  Object.values(state.charts).forEach((ch) => ch && ch.destroy());
+  state.charts = {};
+  if (state.tab === "dashboard") { c.innerHTML = renderDashboard(); wireDashboard(); }
+  else if (state.tab === "budget") { c.innerHTML = renderBudget(); wireBudget(); }
+  else if (state.tab === "accounts") { c.innerHTML = renderAccounts(); wireAccounts(); }
+  else if (state.tab === "reconcile") { c.innerHTML = renderReconcile(); wireReconcile(); }
+  else if (state.tab === "goals") { c.innerHTML = renderGoals(); wireGoals(); }
+}
+
+// ───────────────────────────── login screen ─────────────────────────────
+
+function renderLogin() {
+  return `
+  <div class="login-wrap">
+    <h1>Budget &amp; Wealth Tracker</h1>
+    <p class="sub">Your data is private to this account (row-level security) even though this site is public.</p>
+    <label>Email</label>
+    <input type="email" id="loginEmail" autocomplete="email" />
+    <label>Password</label>
+    <input type="password" id="loginPassword" autocomplete="current-password" />
+    <div class="login-actions">
+      <button class="btn" id="signInBtn">Sign in</button>
+      <button class="btn secondary" id="signUpBtn">Create account</button>
+    </div>
+  </div>`;
+}
+function wireLogin() {
+  document.getElementById("signInBtn").onclick = () =>
+    doLogin(document.getElementById("loginEmail").value.trim(), document.getElementById("loginPassword").value);
+  document.getElementById("signUpBtn").onclick = () =>
+    doSignup(document.getElementById("loginEmail").value.trim(), document.getElementById("loginPassword").value);
+}
+
+// ───────────────────────────── month picker (shared) ─────────────────────────────
+
+function monthPickerHTML(id) {
+  return `<div class="month-picker">
+    <button class="btn secondary" id="${id}_prev">&larr;</button>
+    <strong>${monthLabel(state.month)}</strong>
+    <button class="btn secondary" id="${id}_next">&rarr;</button>
+  </div>`;
+}
+function wireMonthPicker(id) {
+  document.getElementById(`${id}_prev`).onclick = () => { state.month = shiftMonth(state.month, -1); renderTab(); };
+  document.getElementById(`${id}_next`).onclick = () => { state.month = shiftMonth(state.month, 1); renderTab(); };
+}
+
+// ───────────────────────────── dashboard ─────────────────────────────
+
+function netWorth() {
+  return state.accounts.filter((a) => !a.is_archived).reduce((sum, a) => sum + (a.type === "debt" ? -a.balance : a.balance), 0);
+}
+function monthActuals(ym) {
+  const txns = state.transactions.filter((t) => t.month === ym);
+  const income = txns.filter((t) => t.amount > 0).reduce((s, t) => s + t.amount, 0);
+  const expense = txns.filter((t) => t.amount < 0).reduce((s, t) => s + -t.amount, 0);
+  return { income, expense, net: income - expense };
+}
+function monthPlanned() {
+  const income = state.categories.filter((c) => !c.is_archived && c.kind === "income").reduce((s, c) => s + Number(c.planned_amount), 0);
+  const expense = state.categories.filter((c) => !c.is_archived && c.kind === "expense").reduce((s, c) => s + Number(c.planned_amount), 0);
+  return { income, expense, net: income - expense };
+}
+
+function renderDashboard() {
+  const ym = currentMonth();
+  const actual = monthActuals(ym);
+  const planned = monthPlanned();
+  const nw = netWorth();
+  const allocAccounts = state.accounts.filter((a) => !a.is_archived && Number(a.allocation_pct) > 0);
+  const goals = state.goals.filter((g) => !g.is_archived);
+  return `
+  <div class="grid-3">
+    <div class="card"><div class="stat"><div class="label">Net worth</div><div class="value">${fmtMoney(nw)}</div></div></div>
+    <div class="card"><div class="stat"><div class="label">${monthLabel(ym)} actual net</div>
+      <div class="value ${actual.net >= 0 ? "good" : "bad"}">${fmtMoney(actual.net)}</div>
+      <div class="muted">Income ${fmtMoney(actual.income)} &middot; Spent ${fmtMoney(actual.expense)}</div></div></div>
+    <div class="card"><div class="stat"><div class="label">${monthLabel(ym)} planned net</div>
+      <div class="value">${fmtMoney(planned.net)}</div>
+      <div class="muted">Income ${fmtMoney(planned.income)} &middot; Expense ${fmtMoney(planned.expense)}</div></div></div>
+  </div>
+  <div class="grid-2">
+    <div class="card">
+      <h2>Allocation mix <small>share of new cash, by account</small></h2>
+      ${allocAccounts.length ? `<div class="chart-wrap"><canvas id="allocChart"></canvas></div>` : `<div class="empty-hint">No accounts have an allocation % yet — set one in Accounts &amp; Allocation.</div>`}
+    </div>
+    <div class="card">
+      <h2>Goals</h2>
+      ${goals.length ? goals.map(goalMiniRow).join("") : `<div class="empty-hint">No goals yet — add one in the Goals tab.</div>`}
+    </div>
+  </div>`;
+}
+function goalCurrent(g) {
+  if (g.linked_account_id) {
+    const a = state.accounts.find((a) => a.id === g.linked_account_id);
+    return a ? Number(a.balance) : 0;
+  }
+  return Number(g.manual_current_amount) || 0;
+}
+function goalMiniRow(g) {
+  const cur = goalCurrent(g);
+  const pct = Math.min(100, (cur / Number(g.target_amount)) * 100 || 0);
+  return `<div style="margin-bottom:12px;">
+    <div style="display:flex;justify-content:space-between;font-size:13px;"><span>${esc(g.name)}</span><span class="muted">${fmtMoney(cur)} / ${fmtMoney(g.target_amount)}</span></div>
+    <div class="progress-bar"><div style="width:${pct}%"></div></div>
+  </div>`;
+}
+function wireDashboard() {
+  const allocAccounts = state.accounts.filter((a) => !a.is_archived && Number(a.allocation_pct) > 0);
+  if (allocAccounts.length) {
+    const ctx = document.getElementById("allocChart");
+    state.charts.alloc = new Chart(ctx, {
+      type: "doughnut",
+      data: {
+        labels: allocAccounts.map((a) => a.name),
+        datasets: [{ data: allocAccounts.map((a) => Number(a.allocation_pct)), backgroundColor: palette(allocAccounts.length) }],
+      },
+      options: { plugins: { legend: { position: "bottom", labels: { color: fgColor() } } } },
+    });
+  }
+}
+function palette(n) {
+  const base = ["#2563eb", "#1a8f5a", "#8b3fd9", "#e0ab4e", "#c6334a", "#0ea5a5", "#64748b"];
+  const out = []; for (let i = 0; i < n; i++) out.push(base[i % base.length]); return out;
+}
+function fgColor() {
+  return getComputedStyle(document.body).getPropertyValue("--text") || "#1a1f29";
+}
+
+// ───────────────────────────── budget tab ─────────────────────────────
+
+function categoryActual(catId, ym) {
+  return state.transactions.filter((t) => t.category_id === catId && t.month === ym).reduce((s, t) => s + t.amount, 0);
+}
+
+function renderBudget() {
+  const cats = state.categories.filter((c) => !c.is_archived);
+  const income = cats.filter((c) => c.kind === "income");
+  const expense = cats.filter((c) => c.kind === "expense");
+  const rows = (list) => list.map((c) => {
+    const actualRaw = categoryActual(c.id, state.month);
+    const actual = c.kind === "expense" ? -actualRaw : actualRaw;
+    const variance = c.kind === "expense" ? Number(c.planned_amount) - actual : actual - Number(c.planned_amount);
+    return `<tr>
+      <td><input class="cell" data-table="budget_categories" data-id="${c.id}" data-field="name" value="${esc(c.name)}" /></td>
+      <td class="num"><input class="cell num-input" data-table="budget_categories" data-id="${c.id}" data-field="planned_amount" data-cast="number" type="number" step="0.01" value="${c.planned_amount}" /></td>
+      <td class="num">${fmtMoney(actual)}</td>
+      <td class="num ${variance >= 0 ? "good" : "bad"}" style="color:var(--${variance >= 0 ? "good" : "bad"})">${fmtMoney(variance)}</td>
+      <td><input class="cell" data-table="budget_categories" data-id="${c.id}" data-field="keywords" data-cast="array" placeholder="match keywords, comma-sep" value="${esc((c.keywords || []).join(", "))}" /></td>
+      <td class="row-actions"><button class="icon-btn" data-archive-cat="${c.id}" title="Archive">&#128465;</button></td>
+    </tr>`;
+  }).join("");
+  return `
+  <div class="card">
+    <div class="toolbar"><h2>Budget — ${monthLabel(state.month)}</h2>${monthPickerHTML("budget")}</div>
+    <h2 style="margin-top:8px;">Income</h2>
+    <table><thead><tr><th>Category</th><th class="num">Planned</th><th class="num">Actual</th><th class="num">Variance</th><th>Auto-match keywords</th><th></th></tr></thead>
+    <tbody>${rows(income) || `<tr><td colspan="6" class="empty-hint">No income categories.</td></tr>`}</tbody></table>
+    <button class="btn secondary" id="addIncomeCat" style="margin-top:8px;">+ Add income category</button>
+    <h2 style="margin-top:20px;">Expenses</h2>
+    <table><thead><tr><th>Category</th><th class="num">Planned</th><th class="num">Actual</th><th class="num">Variance</th><th>Auto-match keywords</th><th></th></tr></thead>
+    <tbody>${rows(expense) || `<tr><td colspan="6" class="empty-hint">No expense categories.</td></tr>`}</tbody></table>
+    <button class="btn secondary" id="addExpenseCat" style="margin-top:8px;">+ Add expense category</button>
+  </div>
+  <div class="card">
+    <h2>Planned vs. actual</h2>
+    <div class="chart-wrap"><canvas id="budgetChart"></canvas></div>
+  </div>`;
+}
+function wireBudget() {
+  wireMonthPicker("budget");
+  document.getElementById("addIncomeCat").onclick = async () => {
+    const r = await insertRow("budget_categories", { name: "New income", kind: "income", planned_amount: 0, sort_order: state.categories.length });
+    if (r) { state.categories.push(r); renderTab(); }
+  };
+  document.getElementById("addExpenseCat").onclick = async () => {
+    const r = await insertRow("budget_categories", { name: "New expense", kind: "expense", planned_amount: 0, sort_order: state.categories.length });
+    if (r) { state.categories.push(r); renderTab(); }
+  };
+  document.querySelectorAll("[data-archive-cat]").forEach((b) => b.onclick = async () => {
+    const id = b.dataset.archiveCat;
+    if (await updateRow("budget_categories", id, { is_archived: true })) {
+      const c = state.categories.find((x) => x.id === id); if (c) c.is_archived = true;
+      renderTab();
+    }
+  });
+  wireAutosave();
+  const cats = state.categories.filter((c) => !c.is_archived);
+  const ctx = document.getElementById("budgetChart");
+  state.charts.budget = new Chart(ctx, {
+    type: "bar",
+    data: {
+      labels: cats.map((c) => c.name),
+      datasets: [
+        { label: "Planned", data: cats.map((c) => Number(c.planned_amount)), backgroundColor: "#64748b" },
+        { label: "Actual", data: cats.map((c) => { const raw = categoryActual(c.id, state.month); return Math.abs(raw); }), backgroundColor: "#2563eb" },
+      ],
+    },
+    options: { scales: { x: { ticks: { color: fgColor() } }, y: { ticks: { color: fgColor() } } }, plugins: { legend: { labels: { color: fgColor() } } } },
+  });
+}
+
+// ───────────────────────────── shared autosave for .cell inputs ─────────────────────────────
+
+function wireAutosave() {
+  document.querySelectorAll("input.cell[data-table]").forEach((input) => {
+    input.onchange = async () => {
+      const { table, id, field, cast } = input.dataset;
+      let value = input.value;
+      if (cast === "number") value = parseFloat(value) || 0;
+      if (cast === "array") value = value.split(",").map((s) => s.trim()).filter(Boolean);
+      const ok = await updateRow(table, id, { [field]: value });
+      if (ok) {
+        const list = { budget_categories: state.categories, accounts: state.accounts, goals: state.goals }[table];
+        const row = list && list.find((r) => r.id === id);
+        if (row) row[field] = value;
+        renderTab();
+      }
+    };
+  });
+}
+
+// ───────────────────────────── accounts & allocation tab ─────────────────────────────
+
+function renderAccounts() {
+  const accs = state.accounts.filter((a) => !a.is_archived);
+  const rows = accs.map((a) => `<tr>
+    <td><input class="cell" data-table="accounts" data-id="${a.id}" data-field="name" value="${esc(a.name)}" /></td>
+    <td><select class="cell" data-table="accounts" data-id="${a.id}" data-field="type">
+      ${["checking", "savings", "investment", "debt", "other"].map((t) => `<option value="${t}" ${a.type === t ? "selected" : ""}>${t}</option>`).join("")}
+    </select></td>
+    <td><input class="cell" data-table="accounts" data-id="${a.id}" data-field="institution" value="${esc(a.institution || "")}" /></td>
+    <td class="num"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="balance" data-cast="number" type="number" step="0.01" value="${a.balance}" /></td>
+    <td class="num"><span style="white-space:nowrap;display:inline-flex;align-items:center;gap:3px;"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_pct" data-cast="number" type="number" step="0.1" value="${a.allocation_pct}" style="width:60px" />%</span></td>
+    <td class="num"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_fixed" data-cast="number" type="number" step="0.01" placeholder="—" value="${a.allocation_fixed ?? ""}" /></td>
+    <td class="num"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_priority" data-cast="number" type="number" step="1" value="${a.allocation_priority}" style="width:50px" /></td>
+    <td class="row-actions"><button class="icon-btn" data-archive-acc="${a.id}" title="Archive">&#128465;</button></td>
+  </tr>`).join("");
+
+  const allocHistory = state.allocations.slice(0, 8).map((al) => `<tr>
+    <td>${monthLabel(al.month)}</td><td class="num">${fmtMoney(al.total_allocated)}</td>
+    <td>${Object.entries(al.breakdown || {}).map(([id, amt]) => {
+      const acc = state.accounts.find((a) => a.id === id);
+      return `${acc ? esc(acc.name) : "?"}: ${fmtMoney(amt)}`;
+    }).join(", ")}</td>
+  </tr>`).join("");
+
+  return `
+  <div class="card">
+    <h2>Accounts <small>allocation % splits new cash across accounts; fixed $ fills first, in priority order (lowest first)</small></h2>
+    <table><thead><tr><th>Name</th><th>Type</th><th>Institution</th><th class="num">Balance</th><th class="num">Alloc %</th><th class="num">Fixed $ first</th><th class="num">Priority</th><th></th></tr></thead>
+    <tbody>${rows || `<tr><td colspan="8" class="empty-hint">No accounts yet.</td></tr>`}</tbody></table>
+    <button class="btn secondary" id="addAccount" style="margin-top:8px;">+ Add account</button>
+  </div>
+  <div class="card">
+    <h2>Allocate leftover cash</h2>
+    <div style="display:flex;gap:10px;align-items:end;flex-wrap:wrap;">
+      <div><label class="muted">Amount to allocate</label><br/><input type="number" id="allocAmount" step="0.01" placeholder="0.00" /></div>
+      <div><label class="muted">Month</label><br/><input type="text" id="allocMonth" value="${state.month}" style="width:100px" /></div>
+      <button class="btn secondary" id="previewAllocBtn">Preview</button>
+    </div>
+    <div id="allocPreview"></div>
+  </div>
+  <div class="card">
+    <h2>Allocation history</h2>
+    <table><thead><tr><th>Month</th><th class="num">Total</th><th>Breakdown</th></tr></thead>
+    <tbody>${allocHistory || `<tr><td colspan="3" class="empty-hint">No allocations recorded yet.</td></tr>`}</tbody></table>
+  </div>`;
+}
+
+function computeAllocation(amount) {
+  let remaining = amount;
+  const breakdown = {};
+  const fixedAccs = state.accounts.filter((a) => !a.is_archived && Number(a.allocation_fixed) > 0)
+    .sort((a, b) => a.allocation_priority - b.allocation_priority);
+  for (const a of fixedAccs) {
+    if (remaining <= 0) break;
+    const fill = Math.min(Number(a.allocation_fixed), remaining);
+    breakdown[a.id] = (breakdown[a.id] || 0) + fill;
+    remaining -= fill;
+  }
+  const pctAccs = state.accounts.filter((a) => !a.is_archived && Number(a.allocation_pct) > 0);
+  const totalPct = pctAccs.reduce((s, a) => s + Number(a.allocation_pct), 0);
+  if (remaining > 0 && totalPct > 0) {
+    for (const a of pctAccs) {
+      const share = remaining * (Number(a.allocation_pct) / totalPct);
+      breakdown[a.id] = (breakdown[a.id] || 0) + share;
+    }
+    remaining = 0;
+  }
+  return { breakdown, unallocated: remaining };
+}
+
+function wireAccounts() {
+  document.getElementById("addAccount").onclick = async () => {
+    const r = await insertRow("accounts", { name: "New account", type: "savings", balance: 0, sort_order: state.accounts.length });
+    if (r) { state.accounts.push(r); renderTab(); }
+  };
+  document.querySelectorAll("[data-archive-acc]").forEach((b) => b.onclick = async () => {
+    const id = b.dataset.archiveAcc;
+    if (await updateRow("accounts", id, { is_archived: true })) {
+      const a = state.accounts.find((x) => x.id === id); if (a) a.is_archived = true;
+      renderTab();
+    }
+  });
+  wireAutosave();
+  document.getElementById("previewAllocBtn").onclick = () => {
+    const amount = parseFloat(document.getElementById("allocAmount").value) || 0;
+    const month = document.getElementById("allocMonth").value.trim() || state.month;
+    if (amount <= 0) { toast("Enter an amount greater than 0.", true); return; }
+    const { breakdown, unallocated } = computeAllocation(amount);
+    const rows = Object.entries(breakdown).map(([id, amt]) => {
+      const a = state.accounts.find((x) => x.id === id);
+      return `<tr><td>${a ? esc(a.name) : "?"}</td><td class="num">${fmtMoney(amt)}</td><td class="num">${fmtMoney((a ? Number(a.balance) : 0) + amt)}</td></tr>`;
+    }).join("");
+    document.getElementById("allocPreview").innerHTML = `
+      <table style="margin-top:12px;"><thead><tr><th>Account</th><th class="num">Receives</th><th class="num">New balance</th></tr></thead>
+      <tbody>${rows}</tbody></table>
+      ${unallocated > 0.01 ? `<p class="muted">${fmtMoney(unallocated)} left unallocated — no account has an allocation % set to absorb it.</p>` : ""}
+      <button class="btn" id="confirmAllocBtn" style="margin-top:10px;">Confirm &amp; apply</button>`;
+    document.getElementById("confirmAllocBtn").onclick = async () => {
+      for (const [id, amt] of Object.entries(breakdown)) {
+        const a = state.accounts.find((x) => x.id === id);
+        if (a) { await updateRow("accounts", id, { balance: Number(a.balance) + amt }); a.balance = Number(a.balance) + amt; }
+      }
+      const rec = await insertRow("allocations", { month, total_allocated: amount, breakdown });
+      if (rec) state.allocations.unshift(rec);
+      toast("Allocation applied.");
+      renderTab();
+    };
+  };
+}
+
+// ───────────────────────────── reconcile tab ─────────────────────────────
+
+function renderReconcile() {
+  const monthTxns = state.transactions.filter((t) => t.month === state.month).sort((a, b) => (a.txn_date < b.txn_date ? 1 : -1));
+  const totalIn = monthTxns.filter((t) => t.amount > 0).reduce((s, t) => s + t.amount, 0);
+  const totalOut = monthTxns.filter((t) => t.amount < 0).reduce((s, t) => s + t.amount, 0);
+  return `
+  <div class="card">
+    <div class="toolbar"><h2>Import bank CSV</h2>${monthPickerHTML("recon")}</div>
+    <p class="muted">Export a transaction CSV from your bank and paste it below, or choose the file. Nothing is saved until you review and click "Commit".</p>
+    <input type="file" id="csvFile" accept=".csv,text/csv" />
+    <textarea id="csvText" rows="6" style="width:100%;margin-top:8px;" placeholder="Date,Description,Amount&#10;2026-11-01,Paycheck,2500.00&#10;2026-11-02,Grocery Store,-84.12"></textarea>
+    <div style="margin-top:8px;"><button class="btn" id="parseCsvBtn">Parse</button></div>
+    <div id="importArea"></div>
+  </div>
+  <div class="card">
+    <h2>Transactions — ${monthLabel(state.month)} <small>${fmtMoney(totalIn)} in &middot; ${fmtMoney(totalOut)} out</small></h2>
+    <table><thead><tr><th>Date</th><th>Description</th><th>Category</th><th class="num">Amount</th><th></th></tr></thead>
+    <tbody>${monthTxns.map(txnRow).join("") || `<tr><td colspan="5" class="empty-hint">No transactions imported for this month yet.</td></tr>`}</tbody></table>
+  </div>`;
+}
+function txnRow(t) {
+  const cat = state.categories.find((c) => c.id === t.category_id);
+  return `<tr>
+    <td>${t.txn_date}</td><td>${esc(t.description)}</td>
+    <td><select class="cell" data-table="transactions" data-id="${t.id}" data-field="category_id">
+      <option value="">(uncategorized)</option>
+      ${state.categories.filter((c) => !c.is_archived).map((c) => `<option value="${c.id}" ${c.id === t.category_id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
+    </select></td>
+    <td class="num" style="color:${t.amount < 0 ? "var(--bad)" : "var(--good)"}">${fmtMoney(t.amount)}</td>
+    <td><button class="icon-btn" data-del-txn="${t.id}">&#128465;</button></td>
+  </tr>`;
+}
+function wireReconcile() {
+  wireMonthPicker("recon");
+  document.getElementById("csvFile").onchange = (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    const reader = new FileReader();
+    reader.onload = () => { document.getElementById("csvText").value = reader.result; };
+    reader.readAsText(f);
+  };
+  document.getElementById("parseCsvBtn").onclick = () => {
+    const text = document.getElementById("csvText").value;
+    const rows = parseCSV(text);
+    if (rows.length < 2) { toast("Paste a CSV with a header row and at least one data row.", true); return; }
+    const headers = rows[0];
+    state.importPreview = { headers, mapping: guessMapping(headers), dataRows: rows.slice(1), accountId: "", include: rows.slice(1).map(() => true), overrideCat: {} };
+    renderImportArea();
+  };
+  wireAutosaveTxn();
+  document.querySelectorAll("[data-del-txn]").forEach((b) => b.onclick = async () => {
+    const id = b.dataset.delTxn;
+    if (await deleteRow("transactions", id)) { state.transactions = state.transactions.filter((t) => t.id !== id); renderTab(); }
+  });
+}
+function wireAutosaveTxn() {
+  document.querySelectorAll("select.cell[data-table='transactions']").forEach((sel) => {
+    sel.onchange = async () => {
+      const id = sel.dataset.id;
+      const value = sel.value || null;
+      if (await updateRow("transactions", id, { category_id: value })) {
+        const t = state.transactions.find((x) => x.id === id); if (t) t.category_id = value;
+      }
+    };
+  });
+}
+function normalizeAmount(cols, mapping) {
+  const get = (key) => { const idx = mapping.indexOf(key); return idx > -1 ? cols[idx] : ""; };
+  if (mapping.includes("amount")) return parseMoneyStr(get("amount"));
+  const debit = parseMoneyStr(get("debit"));
+  const credit = parseMoneyStr(get("credit"));
+  return credit - Math.abs(debit);
+}
+function renderImportArea() {
+  const p = state.importPreview;
+  const area = document.getElementById("importArea");
+  const mapOptions = ["ignore", "date", "description", "amount", "debit", "credit"];
+  const mapRows = p.headers.map((h, i) => `<div class="map-row">
+    <span class="muted">${esc(h)}</span>
+    <select data-map-idx="${i}">${mapOptions.map((o) => `<option value="${o}" ${p.mapping[i] === o ? "selected" : ""}>${o}</option>`).join("")}</select>
+  </div>`).join("");
+
+  const previewRows = p.dataRows.map((cols, i) => {
+    const dateIdx = p.mapping.indexOf("date");
+    const descIdx = p.mapping.indexOf("description");
+    const date = dateIdx > -1 ? cols[dateIdx] : "";
+    const desc = descIdx > -1 ? cols[descIdx] : "";
+    const amount = normalizeAmount(cols, p.mapping);
+    const guessed = p.overrideCat[i] !== undefined ? p.overrideCat[i] : guessCategory(desc);
+    return `<tr>
+      <td><input type="checkbox" data-inc-idx="${i}" ${p.include[i] ? "checked" : ""}/></td>
+      <td>${esc(date)}</td><td>${esc(desc)}</td>
+      <td class="num" style="color:${amount < 0 ? "var(--bad)" : "var(--good)"}">${fmtMoney(amount)}</td>
+      <td><select data-catoverride-idx="${i}">
+        <option value="">(uncategorized)</option>
+        ${state.categories.filter((c) => !c.is_archived).map((c) => `<option value="${c.id}" ${c.id === guessed ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
+      </select></td>
+    </tr>`;
+  }).join("");
+
+  area.innerHTML = `
+    <div class="grid-2" style="margin-top:14px;">
+      <fieldset><legend>Column mapping</legend>${mapRows}</fieldset>
+      <fieldset><legend>Assign to account (optional)</legend>
+        <select id="importAccount"><option value="">(none)</option>
+          ${state.accounts.filter((a) => !a.is_archived).map((a) => `<option value="${a.id}" ${a.id === p.accountId ? "selected" : ""}>${esc(a.name)}</option>`).join("")}
+        </select>
+        <p class="muted">Amount is read as a single signed "Amount" column if mapped, otherwise Credit − Debit.</p>
+      </fieldset>
+    </div>
+    <table style="margin-top:12px;"><thead><tr><th></th><th>Date</th><th>Description</th><th class="num">Amount</th><th>Category</th></tr></thead>
+    <tbody>${previewRows}</tbody></table>
+    <button class="btn" id="commitImportBtn" style="margin-top:10px;">Commit import (${p.include.filter(Boolean).length} rows)</button>`;
+
+  document.querySelectorAll("[data-map-idx]").forEach((sel) => sel.onchange = () => { p.mapping[+sel.dataset.mapIdx] = sel.value; renderImportArea(); });
+  document.querySelectorAll("[data-inc-idx]").forEach((cb) => cb.onchange = () => { p.include[+cb.dataset.incIdx] = cb.checked; renderImportArea(); });
+  document.querySelectorAll("[data-catoverride-idx]").forEach((sel) => sel.onchange = () => { p.overrideCat[+sel.dataset.catoverrideIdx] = sel.value || null; });
+  document.getElementById("importAccount").onchange = (e) => { p.accountId = e.target.value; };
+  document.getElementById("commitImportBtn").onclick = commitImport;
+}
+async function commitImport() {
+  const p = state.importPreview;
+  const dateIdx = p.mapping.indexOf("date");
+  const descIdx = p.mapping.indexOf("description");
+  if (dateIdx === -1 || descIdx === -1) { toast("Map both a Date and Description column first.", true); return; }
+  const toInsert = [];
+  p.dataRows.forEach((cols, i) => {
+    if (!p.include[i]) return;
+    const date = cols[dateIdx];
+    const iso = normalizeDate(date);
+    if (!iso) return;
+    toInsert.push({
+      txn_date: iso,
+      month: iso.slice(0, 7),
+      description: cols[descIdx] || "(no description)",
+      amount: normalizeAmount(cols, p.mapping),
+      category_id: p.overrideCat[i] !== undefined ? p.overrideCat[i] : guessCategory(cols[descIdx] || ""),
+      account_id: p.accountId || null,
+      source: "import",
+    });
+  });
+  if (!toInsert.length) { toast("Nothing to import.", true); return; }
+  const { data, error } = await sb.from("transactions").insert(toInsert).select();
+  if (error) { toast(`Import failed: ${error.message}`, true); return; }
+  state.transactions.unshift(...data);
+  state.importPreview = null;
+  toast(`Imported ${data.length} transactions.`);
+  renderTab();
+}
+function normalizeDate(s) {
+  if (!s) return null;
+  s = s.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
+  if (m) {
+    let [, mm, dd, yy] = m;
+    if (yy.length === 2) yy = "20" + yy;
+    return `${yy}-${mm.padStart(2, "0")}-${dd.padStart(2, "0")}`;
+  }
+  const d = new Date(s);
+  if (!isNaN(d)) return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  return null;
+}
+
+// ───────────────────────────── goals tab ─────────────────────────────
+
+function renderGoals() {
+  const goals = state.goals.filter((g) => !g.is_archived);
+  return `
+  <div class="card">
+    <h2>Goals</h2>
+    ${goals.map(goalCard).join("") || `<div class="empty-hint">No goals yet.</div>`}
+    <button class="btn secondary" id="addGoal" style="margin-top:8px;">+ Add goal</button>
+  </div>`;
+}
+function estimatePace(accountId) {
+  if (!accountId) return null;
+  const amounts = state.allocations
+    .filter((al) => al.breakdown && al.breakdown[accountId])
+    .slice(0, 3)
+    .map((al) => Number(al.breakdown[accountId]));
+  if (!amounts.length) return null;
+  return amounts.reduce((s, a) => s + a, 0) / amounts.length;
+}
+function goalCard(g) {
+  const cur = goalCurrent(g);
+  const pct = Math.min(100, (cur / Number(g.target_amount)) * 100 || 0);
+  const pace = estimatePace(g.linked_account_id);
+  let paceLine = "No allocation history yet for this account.";
+  if (pace && pace > 0) {
+    const monthsLeft = Math.max(0, Math.ceil((Number(g.target_amount) - cur) / pace));
+    paceLine = cur >= Number(g.target_amount) ? "Goal reached." : `~${monthsLeft} month(s) at recent pace (${fmtMoney(pace)}/mo)`;
+  } else if (!g.linked_account_id) {
+    paceLine = "Not linked to an account — update manually.";
+  }
+  return `<div class="card" style="background:var(--surface-2);">
+    <div class="grid-2">
+      <div>
+        <label class="muted">Name</label>
+        <input class="cell" data-table="goals" data-id="${g.id}" data-field="name" value="${esc(g.name)}" />
+        <label class="muted" style="margin-top:8px;display:block;">Target amount</label>
+        <input class="cell num-input" data-table="goals" data-id="${g.id}" data-field="target_amount" data-cast="number" type="number" step="0.01" value="${g.target_amount}" />
+        <label class="muted" style="margin-top:8px;display:block;">Target date</label>
+        <input class="cell" data-table="goals" data-id="${g.id}" data-field="target_date" type="date" value="${g.target_date || ""}" />
+      </div>
+      <div>
+        <label class="muted">Linked account</label>
+        <select class="cell" data-table="goals" data-id="${g.id}" data-field="linked_account_id">
+          <option value="">(none — track manually)</option>
+          ${state.accounts.filter((a) => !a.is_archived).map((a) => `<option value="${a.id}" ${a.id === g.linked_account_id ? "selected" : ""}>${esc(a.name)}</option>`).join("")}
+        </select>
+        ${!g.linked_account_id ? `<label class="muted" style="margin-top:8px;display:block;">Current amount</label>
+          <input class="cell num-input" data-table="goals" data-id="${g.id}" data-field="manual_current_amount" data-cast="number" type="number" step="0.01" value="${g.manual_current_amount ?? 0}" />` : ""}
+        <label class="muted" style="margin-top:8px;display:block;">Notes</label>
+        <input class="cell" data-table="goals" data-id="${g.id}" data-field="notes" value="${esc(g.notes || "")}" />
+      </div>
+    </div>
+    <div class="progress-bar" style="margin-top:12px;"><div style="width:${pct}%"></div></div>
+    <div class="muted" style="margin-top:4px;">${fmtMoney(cur)} / ${fmtMoney(g.target_amount)} &middot; ${paceLine}</div>
+    <button class="icon-btn" data-archive-goal="${g.id}" style="margin-top:6px;">Archive goal</button>
+  </div>`;
+}
+function wireGoals() {
+  document.getElementById("addGoal").onclick = async () => {
+    const r = await insertRow("goals", { name: "New goal", target_amount: 1000 });
+    if (r) { state.goals.push(r); renderTab(); }
+  };
+  document.querySelectorAll("[data-archive-goal]").forEach((b) => b.onclick = async () => {
+    const id = b.dataset.archiveGoal;
+    if (await updateRow("goals", id, { is_archived: true })) {
+      const g = state.goals.find((x) => x.id === id); if (g) g.is_archived = true;
+      renderTab();
+    }
+  });
+  wireAutosave();
+}
+
+// ───────────────────────────── boot ─────────────────────────────
+
+async function boot() {
+  const { data: { session } } = await sb.auth.getSession();
+  state.user = session ? session.user : null;
+  if (state.user) await loadAll();
+  render();
+  sb.auth.onAuthStateChange(async (event, session) => {
+    const wasLoggedIn = !!state.user;
+    state.user = session ? session.user : null;
+    if (state.user && !wasLoggedIn) { await loadAll(); render(); }
+    else if (!state.user && wasLoggedIn) render();
+  });
+}
+boot();
