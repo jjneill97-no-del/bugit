@@ -811,6 +811,7 @@ function additionalMedicareThreshold(filingStatus) {
 // inflation-adjusts these ~2-3%/yr and recent legislation changed some amounts, so
 // treat this as an approximation; override with your own % above if you know better).
 const STANDARD_DEDUCTION_2025 = { single: 15000, married_joint: 30000, married_separate: 15000, head_of_household: 22500 };
+const SS_WAGE_BASE_2025 = 176100; // SSA's 2025 cap — adjusts yearly, override below if you have a more current figure
 const FEDERAL_BRACKETS_2025 = {
   single: [[0.10, 11925], [0.12, 48475], [0.22, 103350], [0.24, 197300], [0.32, 250525], [0.35, 626350], [0.37, Infinity]],
   married_joint: [[0.10, 23850], [0.12, 96950], [0.22, 206700], [0.24, 394600], [0.32, 501050], [0.35, 751600], [0.37, Infinity]],
@@ -865,8 +866,9 @@ function renderIncomeSources() {
 
   const w2Rows = rows.filter((r) => r.treatment === "w2");
   const ficaWagesAnnual = w2Rows.reduce((s, r) => s + incomeFicaWages(r) * perYear(r), 0);
-  const ssWageBase = p.ss_wage_base != null ? Number(p.ss_wage_base) : null;
-  const ssAnnual = 0.062 * (ssWageBase != null ? Math.min(ficaWagesAnnual, ssWageBase) : ficaWagesAnnual);
+  const usingAutoSsCap = p.ss_wage_base == null;
+  const ssWageBase = p.ss_wage_base != null ? Number(p.ss_wage_base) : SS_WAGE_BASE_2025;
+  const ssAnnual = 0.062 * Math.min(ficaWagesAnnual, ssWageBase);
   const medThreshold = additionalMedicareThreshold(p.filing_status);
   const medicareAnnual = 0.0145 * ficaWagesAnnual + 0.009 * Math.max(0, ficaWagesAnnual - medThreshold);
 
@@ -960,7 +962,7 @@ function renderIncomeSources() {
     </div>
     <h2 style="margin-top:18px;">W2 payroll taxes (est.) <small>Social Security/Medicare computed directly; federal auto-calculated from your total income (2025 IRS brackets — see note below) unless you set your own % above; state is manual</small></h2>
     <div class="grid-3">
-      <div class="stat"><div class="label">Social Security (annual)</div><div class="value">${fmtMoney(ssAnnual)}</div>${ssWageBase != null ? `<div class="muted">capped at ${fmtMoney(ssWageBase)} wage base</div>` : `<div class="muted">no wage base cap set below</div>`}</div>
+      <div class="stat"><div class="label">Social Security (annual)</div><div class="value">${fmtMoney(ssAnnual)}</div><div class="muted">capped at ${fmtMoney(ssWageBase)} wage base${usingAutoSsCap ? " (auto, 2025 — override below)" : ""}</div></div>
       <div class="stat"><div class="label">Medicare (annual)</div><div class="value">${fmtMoney(medicareAnnual)}</div><div class="muted">incl. 0.9% surtax over ${fmtMoney(medThreshold)}</div></div>
       <div class="stat"><div class="label">Federal + state withholding (annual)</div><div class="value">${fmtMoney(fedWithholdingAnnual + stateWithholdingAnnual)}</div></div>
     </div>
@@ -1025,7 +1027,7 @@ function renderProfile() {
         ${field("401k annual contribution limit <span class='muted'>(this year's IRS elective-deferral limit — check irs.gov, it changes yearly)</span>", `<input type="number" step="1" id="pf_contribution_limit_401k" value="${p.contribution_limit_401k ?? ""}" />`)}
         ${field("On an HSA-eligible health plan?", `<input type="checkbox" id="pf_hsa_eligible" ${p.hsa_eligible ? "checked" : ""} />`)}
         ${field("HSA annual contribution limit <span class='muted'>(this year's IRS limit — self-only vs family differ)</span>", `<input type="number" step="1" id="pf_contribution_limit_hsa" value="${p.contribution_limit_hsa ?? ""}" />`)}
-        ${field("Social Security wage base <span class='muted'>(this year's IRS cap — SS tax stops above this)</span>", `<input type="number" step="1" id="pf_ss_wage_base" value="${p.ss_wage_base ?? ""}" />`)}
+        ${field("Social Security wage base <span class='muted'>(the SSA's cap — SS tax stops above this; leave blank to use our 2025 estimate of $176,100, verify at ssa.gov since it adjusts yearly)</span>", `<input type="number" step="1" id="pf_ss_wage_base" value="${p.ss_wage_base ?? ""}" />`)}
         ${field("Regular paycheck federal withholding % <span class='muted'>(leave blank to auto-calculate from your total income in Income Sources — fill in only if you've got a more precise number off a real paystub)</span>", `<input type="number" step="0.1" id="pf_fed_withholding_pct" value="${p.fed_withholding_pct ?? ""}" />`)}
         ${field("Regular paycheck state withholding %", `<input type="number" step="0.1" id="pf_state_withholding_pct" value="${p.state_withholding_pct ?? ""}" />`)}
         ${field("Bonus/supplemental federal withholding % <span class='muted'>(leave blank to default to the standard 22% flat supplemental rate — confirm on a real bonus paystub if you can)</span>", `<input type="number" step="0.1" id="pf_supplemental_fed_withholding_pct" value="${p.supplemental_fed_withholding_pct ?? ""}" />`)}
