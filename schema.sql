@@ -92,7 +92,7 @@ create table if not exists goals (
 -- ─────────────────────────────────────────────────────────────────────────
 create table if not exists profile (
   user_id uuid primary key references auth.users(id) on delete cascade,
-  birth_date date,
+  birth_year int,                         -- year only, not full DOB — less sensitive if ever breached
   employment_status text check (employment_status in ('w2','self_employed','unemployed','retired','other')),
   annual_income numeric(14,2),
   pay_frequency text check (pay_frequency in ('weekly','biweekly','semimonthly','monthly')),

@@ -754,18 +754,13 @@ function wireGoals() {
 
 // ───────────────────────────── profile tab ─────────────────────────────
 
-function ageFromBirthDate(d) {
-  if (!d) return null;
-  const birth = new Date(d);
-  const today = new Date();
-  let age = today.getFullYear() - birth.getFullYear();
-  const m = today.getMonth() - birth.getMonth();
-  if (m < 0 || (m === 0 && today.getDate() < birth.getDate())) age--;
-  return age;
+function ageFromBirthYear(y) {
+  if (!y) return null;
+  return new Date().getFullYear() - Number(y);
 }
 function renderProfile() {
   const p = state.profile || {};
-  const age = ageFromBirthDate(p.birth_date);
+  const age = ageFromBirthYear(p.birth_year);
   const field = (label, inner) => `<div style="margin-bottom:12px;"><label class="muted" style="display:block;margin-bottom:3px;">${label}</label>${inner}</div>`;
   const sel = (id, options, value) => `<select id="${id}">${options.map(([v, l]) => `<option value="${v}" ${v === (value || "") ? "selected" : ""}>${l}</option>`).join("")}</select>`;
   return `
@@ -773,7 +768,7 @@ function renderProfile() {
     <h2>Profile <small>context used only to tailor advice — never shown to anyone, not used in any budget math</small></h2>
     <div class="grid-2">
       <div>
-        ${field("Birth date" + (age != null ? ` (age ${age})` : ""), `<input type="date" id="pf_birth_date" value="${p.birth_date || ""}" />`)}
+        ${field("Birth year" + (age != null ? ` (age ~${age})` : ""), `<input type="number" step="1" min="1900" max="2100" id="pf_birth_year" placeholder="e.g. 1997" value="${p.birth_year ?? ""}" />`)}
         ${field("Employment status", sel("pf_employment_status", [["", "—"], ["w2", "W-2 employee"], ["self_employed", "Self-employed"], ["unemployed", "Unemployed"], ["retired", "Retired"], ["other", "Other"]], p.employment_status))}
         ${field("Annual income (gross)", `<input type="number" step="0.01" id="pf_annual_income" value="${p.annual_income ?? ""}" />`)}
         ${field("Pay frequency", sel("pf_pay_frequency", [["", "—"], ["weekly", "Weekly"], ["biweekly", "Biweekly"], ["semimonthly", "Semimonthly"], ["monthly", "Monthly"]], p.pay_frequency))}
@@ -798,7 +793,7 @@ async function wireProfile() {
     const val = (id) => document.getElementById(id).value;
     const payload = {
       user_id: state.user.id,
-      birth_date: val("pf_birth_date") || null,
+      birth_year: val("pf_birth_year") ? parseInt(val("pf_birth_year"), 10) : null,
       employment_status: val("pf_employment_status") || null,
       annual_income: val("pf_annual_income") ? parseFloat(val("pf_annual_income")) : null,
       pay_frequency: val("pf_pay_frequency") || null,
