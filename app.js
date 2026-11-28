@@ -9,6 +9,7 @@ const state = {
   transactions: [],
   allocations: [],
   goals: [],
+  profile: null,
   tab: "dashboard",
   month: currentMonth(),
   importPreview: null, // { columns, mapping, rows, accountId }
@@ -100,14 +101,15 @@ function guessCategory(desc) {
 // ───────────────────────────── data access ─────────────────────────────
 
 async function loadAll() {
-  const [acc, cat, txn, alloc, goal] = await Promise.all([
+  const [acc, cat, txn, alloc, goal, prof] = await Promise.all([
     sb.from("accounts").select("*").order("sort_order"),
     sb.from("budget_categories").select("*").order("sort_order"),
     sb.from("transactions").select("*").order("txn_date", { ascending: false }),
     sb.from("allocations").select("*").order("created_at", { ascending: false }),
     sb.from("goals").select("*").order("created_at"),
+    sb.from("profile").select("*").maybeSingle(),
   ]);
-  for (const [name, r] of [["accounts", acc], ["categories", cat], ["transactions", txn], ["allocations", alloc], ["goals", goal]]) {
+  for (const [name, r] of [["accounts", acc], ["categories", cat], ["transactions", txn], ["allocations", alloc], ["goals", goal], ["profile", prof]]) {
     if (r.error) { toast(`Load failed (${name}): ${r.error.message}`, true); }
   }
   state.accounts = acc.data || [];
@@ -115,6 +117,7 @@ async function loadAll() {
   state.transactions = txn.data || [];
   state.allocations = alloc.data || [];
   state.goals = goal.data || [];
+  state.profile = prof.data || null;
 }
 
 async function insertRow(table, row) {
@@ -165,6 +168,7 @@ function render() {
       ${tabBtn("accounts", "Accounts & Allocation")}
       ${tabBtn("reconcile", "Reconcile")}
       ${tabBtn("goals", "Goals")}
+      ${tabBtn("profile", "Profile")}
     </nav>
     <div id="tabContent"></div>
   `;
@@ -184,6 +188,7 @@ function renderTab() {
   else if (state.tab === "accounts") { c.innerHTML = renderAccounts(); wireAccounts(); }
   else if (state.tab === "reconcile") { c.innerHTML = renderReconcile(); wireReconcile(); }
   else if (state.tab === "goals") { c.innerHTML = renderGoals(); wireGoals(); }
+  else if (state.tab === "profile") { c.innerHTML = renderProfile(); wireProfile(); }
 }
 
 // ───────────────────────────── login screen ─────────────────────────────
@@ -745,6 +750,75 @@ function wireGoals() {
     }
   });
   wireAutosave();
+}
+
+// ───────────────────────────── profile tab ─────────────────────────────
+
+function ageFromBirthDate(d) {
+  if (!d) return null;
+  const birth = new Date(d);
+  const today = new Date();
+  let age = today.getFullYear() - birth.getFullYear();
+  const m = today.getMonth() - birth.getMonth();
+  if (m < 0 || (m === 0 && today.getDate() < birth.getDate())) age--;
+  return age;
+}
+function renderProfile() {
+  const p = state.profile || {};
+  const age = ageFromBirthDate(p.birth_date);
+  const field = (label, inner) => `<div style="margin-bottom:12px;"><label class="muted" style="display:block;margin-bottom:3px;">${label}</label>${inner}</div>`;
+  const sel = (id, options, value) => `<select id="${id}">${options.map(([v, l]) => `<option value="${v}" ${v === (value || "") ? "selected" : ""}>${l}</option>`).join("")}</select>`;
+  return `
+  <div class="card">
+    <h2>Profile <small>context used only to tailor advice — never shown to anyone, not used in any budget math</small></h2>
+    <div class="grid-2">
+      <div>
+        ${field("Birth date" + (age != null ? ` (age ${age})` : ""), `<input type="date" id="pf_birth_date" value="${p.birth_date || ""}" />`)}
+        ${field("Employment status", sel("pf_employment_status", [["", "—"], ["w2", "W-2 employee"], ["self_employed", "Self-employed"], ["unemployed", "Unemployed"], ["retired", "Retired"], ["other", "Other"]], p.employment_status))}
+        ${field("Annual income (gross)", `<input type="number" step="0.01" id="pf_annual_income" value="${p.annual_income ?? ""}" />`)}
+        ${field("Pay frequency", sel("pf_pay_frequency", [["", "—"], ["weekly", "Weekly"], ["biweekly", "Biweekly"], ["semimonthly", "Semimonthly"], ["monthly", "Monthly"]], p.pay_frequency))}
+        ${field("Filing status", sel("pf_filing_status", [["", "—"], ["single", "Single"], ["married_joint", "Married filing jointly"], ["married_separate", "Married filing separately"], ["head_of_household", "Head of household"]], p.filing_status))}
+        ${field("State (2-letter)", `<input type="text" id="pf_state" maxlength="2" style="width:60px;text-transform:uppercase;" value="${esc(p.state || "")}" />`)}
+        ${field("Dependents", `<input type="number" step="1" id="pf_dependents" value="${p.dependents ?? 0}" />`)}
+      </div>
+      <div>
+        ${field("Risk tolerance", sel("pf_risk_tolerance", [["", "—"], ["conservative", "Conservative"], ["moderate", "Moderate"], ["aggressive", "Aggressive"]], p.risk_tolerance))}
+        ${field("Target retirement age", `<input type="number" step="1" id="pf_retirement_target_age" value="${p.retirement_target_age ?? ""}" />`)}
+        ${field("Employer 401k match — matches this % of your contribution", `<input type="number" step="0.1" id="pf_employer_match_pct" value="${p.employer_match_pct ?? ""}" />`)}
+        ${field("...up to this % of salary contributed", `<input type="number" step="0.1" id="pf_employer_match_limit_pct" value="${p.employer_match_limit_pct ?? ""}" />`)}
+        ${field("On an HSA-eligible health plan?", `<input type="checkbox" id="pf_hsa_eligible" ${p.hsa_eligible ? "checked" : ""} />`)}
+        ${field("Notes (debts/rates, upcoming plans, anything else)", `<textarea id="pf_notes" rows="4" style="width:100%;">${esc(p.notes || "")}</textarea>`)}
+      </div>
+    </div>
+    <button class="btn" id="saveProfileBtn">Save profile</button>
+  </div>`;
+}
+async function wireProfile() {
+  document.getElementById("saveProfileBtn").onclick = async () => {
+    const val = (id) => document.getElementById(id).value;
+    const payload = {
+      user_id: state.user.id,
+      birth_date: val("pf_birth_date") || null,
+      employment_status: val("pf_employment_status") || null,
+      annual_income: val("pf_annual_income") ? parseFloat(val("pf_annual_income")) : null,
+      pay_frequency: val("pf_pay_frequency") || null,
+      filing_status: val("pf_filing_status") || null,
+      state: val("pf_state").toUpperCase() || null,
+      dependents: parseInt(val("pf_dependents"), 10) || 0,
+      risk_tolerance: val("pf_risk_tolerance") || null,
+      retirement_target_age: val("pf_retirement_target_age") ? parseInt(val("pf_retirement_target_age"), 10) : null,
+      employer_match_pct: val("pf_employer_match_pct") ? parseFloat(val("pf_employer_match_pct")) : null,
+      employer_match_limit_pct: val("pf_employer_match_limit_pct") ? parseFloat(val("pf_employer_match_limit_pct")) : null,
+      hsa_eligible: document.getElementById("pf_hsa_eligible").checked,
+      notes: val("pf_notes") || null,
+      updated_at: new Date().toISOString(),
+    };
+    const { data, error } = await sb.from("profile").upsert(payload, { onConflict: "user_id" }).select().single();
+    if (error) { toast(`Save failed: ${error.message}`, true); return; }
+    state.profile = data;
+    toast("Profile saved.");
+    renderTab();
+  };
 }
 
 // ───────────────────────────── boot ─────────────────────────────

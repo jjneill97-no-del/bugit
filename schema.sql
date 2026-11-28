@@ -87,6 +87,37 @@ create table if not exists goals (
 );
 
 -- ─────────────────────────────────────────────────────────────────────────
+-- Profile: one row per user. Personal/financial context used to tailor
+-- advice (not shown to anyone, not used anywhere else in the app's math).
+-- ─────────────────────────────────────────────────────────────────────────
+create table if not exists profile (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  birth_date date,
+  employment_status text check (employment_status in ('w2','self_employed','unemployed','retired','other')),
+  annual_income numeric(14,2),
+  pay_frequency text check (pay_frequency in ('weekly','biweekly','semimonthly','monthly')),
+  filing_status text check (filing_status in ('single','married_joint','married_separate','head_of_household')),
+  state text,
+  dependents int not null default 0,
+  risk_tolerance text check (risk_tolerance in ('conservative','moderate','aggressive')),
+  retirement_target_age int,
+  employer_match_pct numeric(5,2),        -- employer matches this % of your contribution...
+  employer_match_limit_pct numeric(5,2),  -- ...up to this % of your salary contributed
+  hsa_eligible boolean not null default false,
+  notes text,
+  updated_at timestamptz not null default now()
+);
+alter table profile enable row level security;
+drop policy if exists "owner_select" on profile;
+drop policy if exists "owner_insert" on profile;
+drop policy if exists "owner_update" on profile;
+drop policy if exists "owner_delete" on profile;
+create policy "owner_select" on profile for select using (auth.uid() = user_id);
+create policy "owner_insert" on profile for insert with check (auth.uid() = user_id);
+create policy "owner_update" on profile for update using (auth.uid() = user_id);
+create policy "owner_delete" on profile for delete using (auth.uid() = user_id);
+
+-- ─────────────────────────────────────────────────────────────────────────
 -- Row Level Security — every table is private to the signed-in user who
 -- owns the row. The anon key embedded in the static site can do NOTHING
 -- without a logged-in session.
