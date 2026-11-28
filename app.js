@@ -807,6 +807,41 @@ function additionalMedicareThreshold(filingStatus) {
   if (filingStatus === "married_separate") return 125000;
   return 200000; // single / head_of_household / unset
 }
+// 2025 IRS brackets/standard deduction (most recent figures we're confident in — IRS
+// inflation-adjusts these ~2-3%/yr and recent legislation changed some amounts, so
+// treat this as an approximation; override with your own % above if you know better).
+const STANDARD_DEDUCTION_2025 = { single: 15000, married_joint: 30000, married_separate: 15000, head_of_household: 22500 };
+const FEDERAL_BRACKETS_2025 = {
+  single: [[0.10, 11925], [0.12, 48475], [0.22, 103350], [0.24, 197300], [0.32, 250525], [0.35, 626350], [0.37, Infinity]],
+  married_joint: [[0.10, 23850], [0.12, 96950], [0.22, 206700], [0.24, 394600], [0.32, 501050], [0.35, 751600], [0.37, Infinity]],
+  married_separate: [[0.10, 11925], [0.12, 48475], [0.22, 103350], [0.24, 197300], [0.32, 250525], [0.35, 375800], [0.37, Infinity]],
+  head_of_household: [[0.10, 17000], [0.12, 64850], [0.22, 103350], [0.24, 197300], [0.32, 250500], [0.35, 626350], [0.37, Infinity]],
+};
+function federalBracketsFor(filingStatus) {
+  return FEDERAL_BRACKETS_2025[filingStatus] || FEDERAL_BRACKETS_2025.single;
+}
+function computeFederalTax(taxableIncome, filingStatus) {
+  const brackets = federalBracketsFor(filingStatus);
+  let tax = 0, lower = 0;
+  for (const [rate, upTo] of brackets) {
+    if (taxableIncome <= lower) break;
+    tax += (Math.min(taxableIncome, upTo) - lower) * rate;
+    lower = upTo;
+  }
+  return tax;
+}
+function federalMarginalRate(taxableIncome, filingStatus) {
+  const brackets = federalBracketsFor(filingStatus);
+  let lower = 0;
+  for (const [rate, upTo] of brackets) {
+    if (taxableIncome <= upTo) return rate;
+    lower = upTo;
+  }
+  return brackets[brackets.length - 1][0];
+}
+function incomeTaxableWagesAnnual(s) {
+  return incomeAnnualAmount(s) - incomeDeductionsPerPayment(s) * (INCOME_FREQUENCIES[s.frequency]?.perYear ?? 1);
+}
 function renderIncomeSources() {
   const rows = state.incomeSources.filter((s) => !s.is_archived);
   const total = rows.reduce((s, r) => s + incomeAnnualAmount(r), 0);
@@ -834,14 +869,26 @@ function renderIncomeSources() {
   const ssAnnual = 0.062 * (ssWageBase != null ? Math.min(ficaWagesAnnual, ssWageBase) : ficaWagesAnnual);
   const medThreshold = additionalMedicareThreshold(p.filing_status);
   const medicareAnnual = 0.0145 * ficaWagesAnnual + 0.009 * Math.max(0, ficaWagesAnnual - medThreshold);
+
+  // Auto-estimate federal rate from total income (2025 brackets) when no manual % is set.
+  // Excludes C-corp dividends (likely taxed at preferential qualified-dividend rates, not modeled here).
+  const ordinaryTaxableBase = rows.filter((r) => r.treatment !== "c_corp_dividend")
+    .reduce((s, r) => s + incomeTaxableWagesAnnual(r), 0);
+  const stdDeduction = STANDARD_DEDUCTION_2025[p.filing_status] ?? STANDARD_DEDUCTION_2025.single;
+  const federalTaxableIncome = Math.max(0, ordinaryTaxableBase - stdDeduction);
+  const estFederalTaxAnnual = computeFederalTax(federalTaxableIncome, p.filing_status);
+  const autoEffectiveFedPct = ordinaryTaxableBase > 0 ? (estFederalTaxAnnual / ordinaryTaxableBase) * 100 : 0;
+  const marginalFedPct = federalMarginalRate(federalTaxableIncome, p.filing_status) * 100;
+  const usingAutoFed = p.fed_withholding_pct == null;
+
   const withholdingPct = (s) => s.pay_type === "bonus"
-    ? { fed: Number(p.supplemental_fed_withholding_pct) || 0, state: Number(p.supplemental_state_withholding_pct) || 0 }
-    : { fed: Number(p.fed_withholding_pct) || 0, state: Number(p.state_withholding_pct) || 0 };
+    ? { fed: p.supplemental_fed_withholding_pct != null ? Number(p.supplemental_fed_withholding_pct) : 22, state: Number(p.supplemental_state_withholding_pct) || 0 }
+    : { fed: p.fed_withholding_pct != null ? Number(p.fed_withholding_pct) : autoEffectiveFedPct, state: Number(p.state_withholding_pct) || 0 };
   const fedWithholdingAnnual = w2Rows.reduce((s, r) => s + (withholdingPct(r).fed / 100) * incomeTaxableWages(r) * perYear(r), 0);
   const stateWithholdingAnnual = w2Rows.reduce((s, r) => s + (withholdingPct(r).state / 100) * incomeTaxableWages(r) * perYear(r), 0);
   const w2PretaxAnnual = w2Rows.reduce((s, r) => s + incomeDeductionsPerPayment(r) * perYear(r), 0);
   const netTakeHomeAnnual = w2Gross - w2PretaxAnnual - ssAnnual - medicareAnnual - fedWithholdingAnnual - stateWithholdingAnnual;
-  const hasWithholdingInfo = p.fed_withholding_pct != null || p.state_withholding_pct != null;
+  const hasWithholdingInfo = true;
 
   const tr = rows.map((s) => {
     const expanded = state.expandedIncome.has(s.id);
@@ -867,7 +914,7 @@ function renderIncomeSources() {
           <div><label class="muted" style="display:block;">HSA (this paycheck)</label><input class="cell num-input" data-table="income_sources" data-id="${s.id}" data-field="deduction_hsa" data-cast="number" type="number" step="0.01" value="${s.deduction_hsa ?? 0}" style="width:110px;" /></div>
           <div><label class="muted" style="display:block;">Other pre-tax (insurance, etc.)</label><input class="cell num-input" data-table="income_sources" data-id="${s.id}" data-field="deduction_other" data-cast="number" type="number" step="0.01" value="${s.deduction_other ?? 0}" style="width:110px;" /></div>
         </div>
-        ${isW2 ? `<div class="muted" style="padding:4px 0 8px;">Est. Social Security ${fmtMoney(ssThis)} &middot; Medicare ${fmtMoney(medThis)} &middot; Federal w/h ${fmtMoney(fedThis)} (${wPct.fed}%) &middot; State w/h ${fmtMoney(stateThis)} (${wPct.state}%)</div>` : ""}
+        ${isW2 ? `<div class="muted" style="padding:4px 0 8px;">Est. Social Security ${fmtMoney(ssThis)} &middot; Medicare ${fmtMoney(medThis)} &middot; Federal w/h ${fmtMoney(fedThis)} (${wPct.fed.toFixed(1)}%${s.pay_type !== "bonus" && usingAutoFed ? ", auto" : ""}) &middot; State w/h ${fmtMoney(stateThis)} (${wPct.state.toFixed(1)}%)</div>` : ""}
         <div class="muted">Net this paycheck: <strong>${fmtMoney(net)}</strong>${isW2 ? "" : " (pre-tax deductions only — no payroll tax estimate for this treatment)"}</div>
       </td>
     </tr>` : "";
@@ -911,13 +958,18 @@ function renderIncomeSources() {
         ${limitHsa != null ? `<div class="muted">of ${fmtMoney(limitHsa)} limit — <strong style="color:var(--${roomHsa >= 0 ? "good" : "bad"})">${roomHsa >= 0 ? fmtMoney(roomHsa) + " room left" : fmtMoney(-roomHsa) + " OVER limit"}</strong></div>` : `<div class="muted">set your annual limit below to see room left</div>`}
       </div>
     </div>
-    <h2 style="margin-top:18px;">W2 payroll taxes (est.) <small>Social Security/Medicare computed directly; federal/state use the withholding % you set below</small></h2>
+    <h2 style="margin-top:18px;">W2 payroll taxes (est.) <small>Social Security/Medicare computed directly; federal auto-calculated from your total income (2025 IRS brackets — see note below) unless you set your own % above; state is manual</small></h2>
     <div class="grid-3">
       <div class="stat"><div class="label">Social Security (annual)</div><div class="value">${fmtMoney(ssAnnual)}</div>${ssWageBase != null ? `<div class="muted">capped at ${fmtMoney(ssWageBase)} wage base</div>` : `<div class="muted">no wage base cap set below</div>`}</div>
       <div class="stat"><div class="label">Medicare (annual)</div><div class="value">${fmtMoney(medicareAnnual)}</div><div class="muted">incl. 0.9% surtax over ${fmtMoney(medThreshold)}</div></div>
-      <div class="stat"><div class="label">Federal + state withholding (annual)${hasWithholdingInfo ? "" : " <span class='muted'>— set % below</span>"}</div><div class="value">${fmtMoney(fedWithholdingAnnual + stateWithholdingAnnual)}</div></div>
+      <div class="stat"><div class="label">Federal + state withholding (annual)</div><div class="value">${fmtMoney(fedWithholdingAnnual + stateWithholdingAnnual)}</div></div>
+    </div>
+    <div class="grid-2" style="margin-top:10px;">
+      <div class="stat"><div class="label">Federal effective rate${usingAutoFed ? " (auto)" : " (your override)"}</div><div class="value">${autoEffectiveFedPct.toFixed(1)}%</div><div class="muted">on taxable income ${fmtMoney(federalTaxableIncome)} (after ${fmtMoney(stdDeduction)} standard deduction)</div></div>
+      <div class="stat"><div class="label">Federal marginal rate</div><div class="value">${marginalFedPct.toFixed(0)}%</div><div class="muted">your bonus's flat ${withholdingPct({ pay_type: "bonus" }).fed}% withholding may under/over-withhold vs. this — true up at tax time</div></div>
     </div>
     <div class="stat" style="margin-top:10px;"><div class="label">Est. net take-home from W2 sources (annual)</div><div class="value">${fmtMoney(netTakeHomeAnnual)}</div></div>
+    <p class="muted" style="margin-top:10px;">Federal estimate uses 2025 IRS brackets/standard deduction by filing status — the most recent figures we're confident citing; the IRS adjusts these ~2-3%/yr and recent legislation changed some amounts, so treat this as approximate and set your own % above if you find a more precise figure on a paystub. Excludes C-corp dividend income (likely taxed at lower qualified-dividend rates, not modeled here).</p>
     <p class="muted" style="margin-top:10px;">401k/HSA contributions never hit your bank account — update those account balances directly in Accounts &amp; Allocation when you see them post. Non-W2 income (K-1, dividends, interest, self-employment) isn't payroll-withheld here; budget for quarterly estimated taxes separately.</p>
   </div>`;
 }
@@ -974,9 +1026,9 @@ function renderProfile() {
         ${field("On an HSA-eligible health plan?", `<input type="checkbox" id="pf_hsa_eligible" ${p.hsa_eligible ? "checked" : ""} />`)}
         ${field("HSA annual contribution limit <span class='muted'>(this year's IRS limit — self-only vs family differ)</span>", `<input type="number" step="1" id="pf_contribution_limit_hsa" value="${p.contribution_limit_hsa ?? ""}" />`)}
         ${field("Social Security wage base <span class='muted'>(this year's IRS cap — SS tax stops above this)</span>", `<input type="number" step="1" id="pf_ss_wage_base" value="${p.ss_wage_base ?? ""}" />`)}
-        ${field("Regular paycheck federal withholding % <span class='muted'>(read it off a real paystub for accuracy)</span>", `<input type="number" step="0.1" id="pf_fed_withholding_pct" value="${p.fed_withholding_pct ?? ""}" />`)}
+        ${field("Regular paycheck federal withholding % <span class='muted'>(leave blank to auto-calculate from your total income in Income Sources — fill in only if you've got a more precise number off a real paystub)</span>", `<input type="number" step="0.1" id="pf_fed_withholding_pct" value="${p.fed_withholding_pct ?? ""}" />`)}
         ${field("Regular paycheck state withholding %", `<input type="number" step="0.1" id="pf_state_withholding_pct" value="${p.state_withholding_pct ?? ""}" />`)}
-        ${field("Bonus/supplemental federal withholding % <span class='muted'>(flat supplemental rate, commonly 22% — confirm on your bonus paystub)</span>", `<input type="number" step="0.1" id="pf_supplemental_fed_withholding_pct" value="${p.supplemental_fed_withholding_pct ?? ""}" />`)}
+        ${field("Bonus/supplemental federal withholding % <span class='muted'>(leave blank to default to the standard 22% flat supplemental rate — confirm on a real bonus paystub if you can)</span>", `<input type="number" step="0.1" id="pf_supplemental_fed_withholding_pct" value="${p.supplemental_fed_withholding_pct ?? ""}" />`)}
         ${field("Bonus/supplemental state withholding %", `<input type="number" step="0.1" id="pf_supplemental_state_withholding_pct" value="${p.supplemental_state_withholding_pct ?? ""}" />`)}
         ${field("Notes (debts/rates, upcoming plans, anything else)", `<textarea id="pf_notes" rows="4" style="width:100%;">${esc(p.notes || "")}</textarea>`)}
       </div>
