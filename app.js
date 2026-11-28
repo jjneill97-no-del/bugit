@@ -244,16 +244,18 @@ function monthActuals(ym) {
   const expense = txns.filter((t) => t.amount < 0).reduce((s, t) => s + -t.amount, 0);
   return { income, expense, net: income - expense };
 }
-function monthPlanned() {
-  const income = state.categories.filter((c) => !c.is_archived && c.kind === "income").reduce((s, c) => s + Number(c.planned_amount), 0);
-  const expense = state.categories.filter((c) => !c.is_archived && c.kind === "expense").reduce((s, c) => s + Number(c.planned_amount), 0);
+function monthPlanned(ym) {
+  const taxCtx = buildIncomeTaxCtx();
+  const amountFor = (c) => categoryPlannedForMonth(c, ym, taxCtx).amount;
+  const income = state.categories.filter((c) => !c.is_archived && c.kind === "income").reduce((s, c) => s + amountFor(c), 0);
+  const expense = state.categories.filter((c) => !c.is_archived && c.kind === "expense").reduce((s, c) => s + amountFor(c), 0);
   return { income, expense, net: income - expense };
 }
 
 function renderDashboard() {
   const ym = currentMonth();
   const actual = monthActuals(ym);
-  const planned = monthPlanned();
+  const planned = monthPlanned(ym);
   const nw = netWorth();
   const allocAccounts = state.accounts.filter((a) => !a.is_archived && Number(a.allocation_pct) > 0);
   const goals = state.goals.filter((g) => !g.is_archived);
@@ -325,13 +327,19 @@ function renderBudget() {
   const cats = state.categories.filter((c) => !c.is_archived);
   const income = cats.filter((c) => c.kind === "income");
   const expense = cats.filter((c) => c.kind === "expense");
+  const taxCtx = buildIncomeTaxCtx();
   const rows = (list) => list.map((c) => {
+    const linkedSrc = c.linked_income_source_id ? state.incomeSources.find((s) => s.id === c.linked_income_source_id && !s.is_archived) : null;
+    const { amount: planned, approx } = categoryPlannedForMonth(c, state.month, taxCtx);
     const actualRaw = categoryActual(c.id, state.month);
     const actual = c.kind === "expense" ? -actualRaw : actualRaw;
-    const variance = c.kind === "expense" ? Number(c.planned_amount) - actual : actual - Number(c.planned_amount);
+    const variance = c.kind === "expense" ? planned - actual : actual - planned;
+    const plannedCell = linkedSrc
+      ? `<span title="Linked to income source — edit amount/frequency/deductions in Profile">🔗 ${fmtMoney(planned)}${approx ? " <span class='muted'>(approx)</span>" : ""}</span>`
+      : `<input class="cell num-input" data-table="budget_categories" data-id="${c.id}" data-field="planned_amount" data-cast="number" type="number" step="0.01" value="${c.planned_amount}" />`;
     return `<tr>
       <td><input class="cell" data-table="budget_categories" data-id="${c.id}" data-field="name" value="${esc(c.name)}" /></td>
-      <td class="num"><input class="cell num-input" data-table="budget_categories" data-id="${c.id}" data-field="planned_amount" data-cast="number" type="number" step="0.01" value="${c.planned_amount}" /></td>
+      <td class="num">${plannedCell}</td>
       <td class="num">${fmtMoney(actual)}</td>
       <td class="num ${variance >= 0 ? "good" : "bad"}" style="color:var(--${variance >= 0 ? "good" : "bad"})">${fmtMoney(variance)}</td>
       <td><input class="cell" data-table="budget_categories" data-id="${c.id}" data-field="keywords" data-cast="array" placeholder="match keywords, comma-sep" value="${esc((c.keywords || []).join(", "))}" /></td>
@@ -344,7 +352,11 @@ function renderBudget() {
     <h2 style="margin-top:8px;">Income</h2>
     <table><thead><tr><th>Category</th><th class="num">Planned</th><th class="num">Actual</th><th class="num">Variance</th><th>Auto-match keywords</th><th></th></tr></thead>
     <tbody>${rows(income) || `<tr><td colspan="6" class="empty-hint">No income categories.</td></tr>`}</tbody></table>
-    <button class="btn secondary" id="addIncomeCat" style="margin-top:8px;">+ Add income category</button>
+    <div style="display:flex;gap:8px;margin-top:8px;">
+      <button class="btn secondary" id="addIncomeCat">+ Add income category</button>
+      <button class="btn secondary" id="syncIncomeBtn">🔗 Sync from Income Sources</button>
+    </div>
+    <p class="muted" style="margin-top:6px;">Synced categories compute their planned amount from each income source's amount, frequency, and next payment date — net of 401k/HSA/other deductions and estimated taxes. "(approx)" means the source has no next-payment date set, so its annual total is just spread evenly across months instead of landing in its real month.</p>
     <h2 style="margin-top:20px;">Expenses</h2>
     <table><thead><tr><th>Category</th><th class="num">Planned</th><th class="num">Actual</th><th class="num">Variance</th><th>Auto-match keywords</th><th></th></tr></thead>
     <tbody>${rows(expense) || `<tr><td colspan="6" class="empty-hint">No expense categories.</td></tr>`}</tbody></table>
@@ -355,12 +367,33 @@ function renderBudget() {
     <div class="chart-wrap"><canvas id="budgetChart"></canvas></div>
   </div>`;
 }
+async function syncIncomeToBudget() {
+  const activeSources = state.incomeSources.filter((s) => !s.is_archived);
+  for (const src of activeSources) {
+    const existing = state.categories.find((c) => c.linked_income_source_id === src.id);
+    if (existing) {
+      if (existing.name !== src.name) {
+        if (await updateRow("budget_categories", existing.id, { name: src.name })) existing.name = src.name;
+      }
+    } else {
+      const keywords = src.name.toLowerCase().split(/\s+/).filter((w) => w.length > 2);
+      const r = await insertRow("budget_categories", {
+        name: src.name, kind: "income", planned_amount: 0, keywords,
+        linked_income_source_id: src.id, sort_order: state.categories.length,
+      });
+      if (r) state.categories.push(r);
+    }
+  }
+  toast(`Synced ${activeSources.length} income source(s) to budget categories.`);
+  renderTab();
+}
 function wireBudget() {
   wireMonthPicker("budget");
   document.getElementById("addIncomeCat").onclick = async () => {
     const r = await insertRow("budget_categories", { name: "New income", kind: "income", planned_amount: 0, sort_order: state.categories.length });
     if (r) { state.categories.push(r); renderTab(); }
   };
+  document.getElementById("syncIncomeBtn").onclick = syncIncomeToBudget;
   document.getElementById("addExpenseCat").onclick = async () => {
     const r = await insertRow("budget_categories", { name: "New expense", kind: "expense", planned_amount: 0, sort_order: state.categories.length });
     if (r) { state.categories.push(r); renderTab(); }
@@ -374,13 +407,14 @@ function wireBudget() {
   });
   wireAutosave();
   const cats = state.categories.filter((c) => !c.is_archived);
+  const taxCtx = buildIncomeTaxCtx();
   const ctx = document.getElementById("budgetChart");
   state.charts.budget = new Chart(ctx, {
     type: "bar",
     data: {
       labels: cats.map((c) => c.name),
       datasets: [
-        { label: "Planned", data: cats.map((c) => Number(c.planned_amount)), backgroundColor: "#64748b" },
+        { label: "Planned", data: cats.map((c) => categoryPlannedForMonth(c, state.month, taxCtx).amount), backgroundColor: "#64748b" },
         { label: "Actual", data: cats.map((c) => { const raw = categoryActual(c.id, state.month); return Math.abs(raw); }), backgroundColor: "#2563eb" },
       ],
     },
@@ -843,6 +877,94 @@ function federalMarginalRate(taxableIncome, filingStatus) {
 function incomeTaxableWagesAnnual(s) {
   return incomeAnnualAmount(s) - incomeDeductionsPerPayment(s) * (INCOME_FREQUENCIES[s.frequency]?.perYear ?? 1);
 }
+// Aggregate tax context shared by Income Sources summary and Budget's timing-aware sync —
+// computed once from the full income source list + profile so every per-source net
+// calculation uses the same withholding assumptions.
+function computeIncomeTaxContext(allActiveSources, p) {
+  const perYear = (s) => INCOME_FREQUENCIES[s.frequency]?.perYear ?? 1;
+  const w2Rows = allActiveSources.filter((r) => r.treatment === "w2");
+  const ficaWagesAnnual = w2Rows.reduce((s, r) => s + incomeFicaWages(r) * perYear(r), 0);
+  const usingAutoSsCap = p.ss_wage_base == null;
+  const ssWageBase = p.ss_wage_base != null ? Number(p.ss_wage_base) : SS_WAGE_BASE_2025;
+  const medThreshold = additionalMedicareThreshold(p.filing_status);
+  const ordinaryTaxableBase = allActiveSources.filter((r) => r.treatment !== "c_corp_dividend")
+    .reduce((s, r) => s + incomeTaxableWagesAnnual(r), 0);
+  const stdDeduction = STANDARD_DEDUCTION_2025[p.filing_status] ?? STANDARD_DEDUCTION_2025.single;
+  const federalTaxableIncome = Math.max(0, ordinaryTaxableBase - stdDeduction);
+  const estFederalTaxAnnual = computeFederalTax(federalTaxableIncome, p.filing_status);
+  const autoEffectiveFedPct = ordinaryTaxableBase > 0 ? (estFederalTaxAnnual / ordinaryTaxableBase) * 100 : 0;
+  const marginalFedPct = federalMarginalRate(federalTaxableIncome, p.filing_status) * 100;
+  const usingAutoFed = p.fed_withholding_pct == null;
+  const withholdingPct = (s) => s.pay_type === "bonus"
+    ? { fed: p.supplemental_fed_withholding_pct != null ? Number(p.supplemental_fed_withholding_pct) : 22, state: Number(p.supplemental_state_withholding_pct) || 0 }
+    : { fed: p.fed_withholding_pct != null ? Number(p.fed_withholding_pct) : autoEffectiveFedPct, state: Number(p.state_withholding_pct) || 0 };
+  return {
+    w2Rows, ficaWagesAnnual, usingAutoSsCap, ssWageBase, medThreshold, ordinaryTaxableBase,
+    stdDeduction, federalTaxableIncome, estFederalTaxAnnual, autoEffectiveFedPct, marginalFedPct,
+    usingAutoFed, withholdingPct,
+  };
+}
+function incomeNetPerPayment(s, ctx) {
+  const isW2 = s.treatment === "w2";
+  const wPct = ctx.withholdingPct(s);
+  const ssThis = isW2 ? 0.062 * incomeFicaWages(s) : 0;
+  const medThis = isW2 ? 0.0145 * incomeFicaWages(s) : 0;
+  const fedThis = isW2 ? (wPct.fed / 100) * incomeTaxableWages(s) : 0;
+  const stateThis = isW2 ? (wPct.state / 100) * incomeTaxableWages(s) : 0;
+  return { net: incomePerPaymentAmount(s) - incomeDeductionsPerPayment(s) - ssThis - medThis - fedThis - stateThis, ssThis, medThis, fedThis, stateThis, isW2, wPct };
+}
+function buildIncomeTaxCtx() {
+  return computeIncomeTaxContext(state.incomeSources.filter((s) => !s.is_archived), state.profile || {});
+}
+function parseLocalDate(dateStr) {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  return new Date(y, m - 1, d);
+}
+// How many payments of this source land in calendar month ym ('YYYY-MM')? null = timing
+// unknown (no next_payment_date set on a frequency that needs one, e.g. quarterly/annual).
+function incomeOccurrencesInMonth(s, ym) {
+  const [ty, tm] = ym.split("-").map(Number);
+  if (s.frequency === "monthly") return 1;
+  if (!s.next_payment_date) return null;
+  const anchor = parseLocalDate(s.next_payment_date);
+  if (s.frequency === "one_time") {
+    return (anchor.getFullYear() === ty && anchor.getMonth() + 1 === tm) ? 1 : 0;
+  }
+  if (s.frequency === "annual" || s.frequency === "semiannual" || s.frequency === "quarterly") {
+    const periodMonths = s.frequency === "annual" ? 12 : s.frequency === "semiannual" ? 6 : 3;
+    const diffMonths = (ty - anchor.getFullYear()) * 12 + (tm - (anchor.getMonth() + 1));
+    const mod = ((diffMonths % periodMonths) + periodMonths) % periodMonths;
+    return mod === 0 ? 1 : 0;
+  }
+  if (s.frequency === "weekly" || s.frequency === "biweekly") {
+    const periodDays = s.frequency === "weekly" ? 7 : 14;
+    const start = new Date(ty, tm - 1, 1);
+    const end = new Date(ty, tm, 1);
+    const msPerDay = 86400000;
+    const k0 = Math.ceil(Math.round((start - anchor) / msPerDay) / periodDays);
+    let count = 0;
+    let d = new Date(anchor.getTime() + k0 * periodDays * msPerDay);
+    while (d < end) { if (d >= start) count++; d = new Date(d.getTime() + periodDays * msPerDay); }
+    return count;
+  }
+  return 0;
+}
+function plannedIncomeForMonth(s, ym, ctx) {
+  const occ = incomeOccurrencesInMonth(s, ym);
+  const { net } = incomeNetPerPayment(s, ctx);
+  if (occ === null) {
+    const perYear = INCOME_FREQUENCIES[s.frequency]?.perYear ?? 1;
+    return { amount: (net * perYear) / 12, approx: true };
+  }
+  return { amount: occ * net, approx: false };
+}
+function categoryPlannedForMonth(c, ym, ctx) {
+  if (c.linked_income_source_id) {
+    const src = state.incomeSources.find((s) => s.id === c.linked_income_source_id && !s.is_archived);
+    if (src) return plannedIncomeForMonth(src, ym, ctx);
+  }
+  return { amount: Number(c.planned_amount) || 0, approx: false };
+}
 function renderIncomeSources() {
   const rows = state.incomeSources.filter((s) => !s.is_archived);
   const total = rows.reduce((s, r) => s + incomeAnnualAmount(r), 0);
@@ -864,43 +986,21 @@ function renderIncomeSources() {
   const room401k = limit401k != null ? limit401k - annual401k : null;
   const roomHsa = limitHsa != null ? limitHsa - annualHsa : null;
 
-  const w2Rows = rows.filter((r) => r.treatment === "w2");
-  const ficaWagesAnnual = w2Rows.reduce((s, r) => s + incomeFicaWages(r) * perYear(r), 0);
-  const usingAutoSsCap = p.ss_wage_base == null;
-  const ssWageBase = p.ss_wage_base != null ? Number(p.ss_wage_base) : SS_WAGE_BASE_2025;
+  const ctx = computeIncomeTaxContext(rows, p);
+  const { w2Rows, usingAutoSsCap, ssWageBase, medThreshold, federalTaxableIncome, stdDeduction,
+    autoEffectiveFedPct, marginalFedPct, usingAutoFed, withholdingPct } = ctx;
+  const ficaWagesAnnual = ctx.ficaWagesAnnual;
   const ssAnnual = 0.062 * Math.min(ficaWagesAnnual, ssWageBase);
-  const medThreshold = additionalMedicareThreshold(p.filing_status);
   const medicareAnnual = 0.0145 * ficaWagesAnnual + 0.009 * Math.max(0, ficaWagesAnnual - medThreshold);
-
-  // Auto-estimate federal rate from total income (2025 brackets) when no manual % is set.
-  // Excludes C-corp dividends (likely taxed at preferential qualified-dividend rates, not modeled here).
-  const ordinaryTaxableBase = rows.filter((r) => r.treatment !== "c_corp_dividend")
-    .reduce((s, r) => s + incomeTaxableWagesAnnual(r), 0);
-  const stdDeduction = STANDARD_DEDUCTION_2025[p.filing_status] ?? STANDARD_DEDUCTION_2025.single;
-  const federalTaxableIncome = Math.max(0, ordinaryTaxableBase - stdDeduction);
-  const estFederalTaxAnnual = computeFederalTax(federalTaxableIncome, p.filing_status);
-  const autoEffectiveFedPct = ordinaryTaxableBase > 0 ? (estFederalTaxAnnual / ordinaryTaxableBase) * 100 : 0;
-  const marginalFedPct = federalMarginalRate(federalTaxableIncome, p.filing_status) * 100;
-  const usingAutoFed = p.fed_withholding_pct == null;
-
-  const withholdingPct = (s) => s.pay_type === "bonus"
-    ? { fed: p.supplemental_fed_withholding_pct != null ? Number(p.supplemental_fed_withholding_pct) : 22, state: Number(p.supplemental_state_withholding_pct) || 0 }
-    : { fed: p.fed_withholding_pct != null ? Number(p.fed_withholding_pct) : autoEffectiveFedPct, state: Number(p.state_withholding_pct) || 0 };
   const fedWithholdingAnnual = w2Rows.reduce((s, r) => s + (withholdingPct(r).fed / 100) * incomeTaxableWages(r) * perYear(r), 0);
   const stateWithholdingAnnual = w2Rows.reduce((s, r) => s + (withholdingPct(r).state / 100) * incomeTaxableWages(r) * perYear(r), 0);
   const w2PretaxAnnual = w2Rows.reduce((s, r) => s + incomeDeductionsPerPayment(r) * perYear(r), 0);
   const netTakeHomeAnnual = w2Gross - w2PretaxAnnual - ssAnnual - medicareAnnual - fedWithholdingAnnual - stateWithholdingAnnual;
-  const hasWithholdingInfo = true;
 
   const tr = rows.map((s) => {
     const expanded = state.expandedIncome.has(s.id);
     const isW2 = s.treatment === "w2";
-    const wPct = withholdingPct(s);
-    const ssThis = isW2 ? 0.062 * incomeFicaWages(s) : 0;
-    const medThis = isW2 ? 0.0145 * incomeFicaWages(s) : 0;
-    const fedThis = isW2 ? (wPct.fed / 100) * incomeTaxableWages(s) : 0;
-    const stateThis = isW2 ? (wPct.state / 100) * incomeTaxableWages(s) : 0;
-    const net = incomePerPaymentAmount(s) - incomeDeductionsPerPayment(s) - ssThis - medThis - fedThis - stateThis;
+    const { net, wPct, ssThis, medThis, fedThis, stateThis } = incomeNetPerPayment(s, ctx);
     const detailRow = expanded ? `<tr class="income-detail">
       <td></td>
       <td colspan="7">

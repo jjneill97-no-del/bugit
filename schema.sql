@@ -146,6 +146,10 @@ create table if not exists income_sources (
   created_at timestamptz not null default now()
 );
 
+-- Linked after income_sources exists: when set, a budget category's planned amount is
+-- computed from the income source's own schedule instead of its stored planned_amount.
+alter table budget_categories add column if not exists linked_income_source_id uuid references income_sources(id) on delete set null;
+
 -- ─────────────────────────────────────────────────────────────────────────
 -- Row Level Security — every table is private to the signed-in user who
 -- owns the row. The anon key embedded in the static site can do NOTHING
