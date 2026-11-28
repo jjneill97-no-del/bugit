@@ -94,8 +94,6 @@ create table if not exists profile (
   user_id uuid primary key references auth.users(id) on delete cascade,
   birth_year int,                         -- year only, not full DOB — less sensitive if ever breached
   employment_status text check (employment_status in ('w2','self_employed','unemployed','retired','other')),
-  w2_income numeric(14,2),
-  investment_income numeric(14,2),        -- passive: C-corp dividends, K-1 LLC distributions, etc.
   pay_frequency text check (pay_frequency in ('weekly','biweekly','semimonthly','monthly')),
   filing_status text check (filing_status in ('single','married_joint','married_separate','head_of_household')),
   state text,
@@ -119,6 +117,24 @@ create policy "owner_update" on profile for update using (auth.uid() = user_id);
 create policy "owner_delete" on profile for delete using (auth.uid() = user_id);
 
 -- ─────────────────────────────────────────────────────────────────────────
+-- Income sources: one row per income stream (paycheck, bonus, dividend,
+-- K-1, etc.). pay_type separates recurring income from lump-sum bonuses
+-- (don't baseline a budget off bonus income); treatment drives the tax
+-- notes shown in the app (earned-income / self-employment-tax flags).
+-- ─────────────────────────────────────────────────────────────────────────
+create table if not exists income_sources (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  name text not null,
+  amount numeric(14,2) not null default 0,
+  pay_type text not null default 'regular' check (pay_type in ('regular','bonus')),
+  treatment text not null default 'w2' check (treatment in ('w2','self_employment','k1_active','k1_passive','c_corp_dividend','interest','rental','other')),
+  is_archived boolean not null default false,
+  sort_order int not null default 0,
+  created_at timestamptz not null default now()
+);
+
+-- ─────────────────────────────────────────────────────────────────────────
 -- Row Level Security — every table is private to the signed-in user who
 -- owns the row. The anon key embedded in the static site can do NOTHING
 -- without a logged-in session.
@@ -128,12 +144,13 @@ alter table budget_categories enable row level security;
 alter table transactions enable row level security;
 alter table allocations enable row level security;
 alter table goals enable row level security;
+alter table income_sources enable row level security;
 
 do $$
 declare
   t text;
 begin
-  for t in select unnest(array['accounts','budget_categories','transactions','allocations','goals'])
+  for t in select unnest(array['accounts','budget_categories','transactions','allocations','goals','income_sources'])
   loop
     execute format('drop policy if exists "owner_select" on %I', t);
     execute format('drop policy if exists "owner_insert" on %I', t);

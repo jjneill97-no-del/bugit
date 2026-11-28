@@ -10,6 +10,7 @@ const state = {
   allocations: [],
   goals: [],
   profile: null,
+  incomeSources: [],
   tab: "dashboard",
   month: currentMonth(),
   importPreview: null, // { columns, mapping, rows, accountId }
@@ -101,19 +102,21 @@ function guessCategory(desc) {
 // ───────────────────────────── data access ─────────────────────────────
 
 async function loadAll() {
-  const [acc, cat, txn, alloc, goal, prof] = await Promise.all([
+  const [acc, cat, txn, alloc, goal, prof, inc] = await Promise.all([
     sb.from("accounts").select("*").order("sort_order"),
     sb.from("budget_categories").select("*").order("sort_order"),
     sb.from("transactions").select("*").order("txn_date", { ascending: false }),
     sb.from("allocations").select("*").order("created_at", { ascending: false }),
     sb.from("goals").select("*").order("created_at"),
     sb.from("profile").select("*").maybeSingle(),
+    sb.from("income_sources").select("*").order("sort_order"),
   ]);
-  for (const [name, r] of [["accounts", acc], ["categories", cat], ["transactions", txn], ["allocations", alloc], ["goals", goal], ["profile", prof]]) {
+  for (const [name, r] of [["accounts", acc], ["categories", cat], ["transactions", txn], ["allocations", alloc], ["goals", goal], ["profile", prof], ["income sources", inc]]) {
     if (r.error) { toast(`Load failed (${name}): ${r.error.message}`, true); }
   }
   state.accounts = acc.data || [];
   state.categories = cat.data || [];
+  state.incomeSources = inc.data || [];
   state.transactions = txn.data || [];
   state.allocations = alloc.data || [];
   state.goals = goal.data || [];
@@ -387,7 +390,7 @@ function wireBudget() {
 // ───────────────────────────── shared autosave for .cell inputs ─────────────────────────────
 
 function wireAutosave() {
-  document.querySelectorAll("input.cell[data-table]").forEach((input) => {
+  document.querySelectorAll("input.cell[data-table], select.cell[data-table]").forEach((input) => {
     input.onchange = async () => {
       const { table, id, field, cast } = input.dataset;
       let value = input.value;
@@ -395,7 +398,7 @@ function wireAutosave() {
       if (cast === "array") value = value.split(",").map((s) => s.trim()).filter(Boolean);
       const ok = await updateRow(table, id, { [field]: value });
       if (ok) {
-        const list = { budget_categories: state.categories, accounts: state.accounts, goals: state.goals }[table];
+        const list = { budget_categories: state.categories, accounts: state.accounts, goals: state.goals, income_sources: state.incomeSources }[table];
         const row = list && list.find((r) => r.id === id);
         if (row) row[field] = value;
         renderTab();
@@ -758,20 +761,79 @@ function ageFromBirthYear(y) {
   if (!y) return null;
   return new Date().getFullYear() - Number(y);
 }
+const INCOME_TREATMENTS = {
+  w2: { label: "W2 wages", earned: true, seTax: false },
+  self_employment: { label: "Self-employment / 1099", earned: true, seTax: true },
+  k1_active: { label: "K-1 (active / general partner)", earned: true, seTax: true },
+  k1_passive: { label: "K-1 (passive LLC/partnership)", earned: false, seTax: false },
+  c_corp_dividend: { label: "C-corp dividend", earned: false, seTax: false },
+  interest: { label: "Interest", earned: false, seTax: false },
+  rental: { label: "Rental income", earned: false, seTax: false },
+  other: { label: "Other", earned: false, seTax: false },
+};
+const INCOME_PAY_TYPES = {
+  regular: "Regular / recurring",
+  bonus: "Bonus / one-time",
+};
+function renderIncomeSources() {
+  const rows = state.incomeSources.filter((s) => !s.is_archived);
+  const total = rows.reduce((s, r) => s + Number(r.amount), 0);
+  const earned = rows.filter((r) => INCOME_TREATMENTS[r.treatment]?.earned).reduce((s, r) => s + Number(r.amount), 0);
+  const seTax = rows.filter((r) => INCOME_TREATMENTS[r.treatment]?.seTax).reduce((s, r) => s + Number(r.amount), 0);
+  const bonus = rows.filter((r) => r.pay_type === "bonus").reduce((s, r) => s + Number(r.amount), 0);
+  const regular = total - bonus;
+  const tr = rows.map((s) => `<tr>
+    <td><input class="cell" data-table="income_sources" data-id="${s.id}" data-field="name" value="${esc(s.name)}" /></td>
+    <td class="num"><input class="cell num-input" data-table="income_sources" data-id="${s.id}" data-field="amount" data-cast="number" type="number" step="0.01" value="${s.amount}" style="min-width:100px;" /></td>
+    <td><select class="cell" data-table="income_sources" data-id="${s.id}" data-field="pay_type">${Object.entries(INCOME_PAY_TYPES).map(([v, l]) => `<option value="${v}" ${v === s.pay_type ? "selected" : ""}>${l}</option>`).join("")}</select></td>
+    <td><select class="cell" data-table="income_sources" data-id="${s.id}" data-field="treatment">${Object.entries(INCOME_TREATMENTS).map(([v, m]) => `<option value="${v}" ${v === s.treatment ? "selected" : ""}>${m.label}</option>`).join("")}</select></td>
+    <td class="row-actions"><button class="icon-btn" data-archive-income="${s.id}" title="Archive">&#128465;</button></td>
+  </tr>`).join("");
+  return `
+  <div class="card">
+    <h2>Income sources <small>add each paycheck, bonus, dividend, K-1, etc. — pay type and tax treatment drive the notes below</small></h2>
+    <div style="overflow-x:auto;">
+    <table style="min-width:720px;"><thead><tr><th style="min-width:180px;">Source</th><th class="num" style="min-width:110px;">Est. annual amount</th><th style="min-width:150px;">Pay type</th><th style="min-width:160px;">Tax treatment</th><th></th></tr></thead>
+    <tbody>${tr || `<tr><td colspan="5" class="empty-hint">No income sources yet.</td></tr>`}</tbody></table>
+    </div>
+    <button class="btn secondary" id="addIncomeSource" style="margin-top:8px;">+ Add income source</button>
+    <div class="grid-3" style="margin-top:14px;">
+      <div class="stat"><div class="label">Total est. income</div><div class="value">${fmtMoney(total)}</div></div>
+      <div class="stat"><div class="label">Regular (safe to budget monthly)</div><div class="value">${fmtMoney(regular)}</div></div>
+      <div class="stat"><div class="label">Bonus (treat as lump-sum, not baseline)</div><div class="value">${fmtMoney(bonus)}</div></div>
+    </div>
+    <div class="grid-2" style="margin-top:10px;">
+      <div class="stat"><div class="label">Earned (counts for IRA/401k)</div><div class="value">${fmtMoney(earned)}</div></div>
+      <div class="stat"><div class="label">Subject to self-employment tax</div><div class="value">${fmtMoney(seTax)}</div></div>
+    </div>
+  </div>`;
+}
+function wireIncomeSources() {
+  document.getElementById("addIncomeSource").onclick = async () => {
+    const r = await insertRow("income_sources", { name: "New income source", amount: 0, treatment: "w2", pay_type: "regular", sort_order: state.incomeSources.length });
+    if (r) { state.incomeSources.push(r); renderTab(); }
+  };
+  document.querySelectorAll("[data-archive-income]").forEach((b) => b.onclick = async () => {
+    const id = b.dataset.archiveIncome;
+    if (await updateRow("income_sources", id, { is_archived: true })) {
+      const s = state.incomeSources.find((x) => x.id === id); if (s) s.is_archived = true;
+      renderTab();
+    }
+  });
+}
 function renderProfile() {
   const p = state.profile || {};
   const age = ageFromBirthYear(p.birth_year);
   const field = (label, inner) => `<div style="margin-bottom:12px;"><label class="muted" style="display:block;margin-bottom:3px;">${label}</label>${inner}</div>`;
   const sel = (id, options, value) => `<select id="${id}">${options.map(([v, l]) => `<option value="${v}" ${v === (value || "") ? "selected" : ""}>${l}</option>`).join("")}</select>`;
   return `
+  ${renderIncomeSources()}
   <div class="card">
     <h2>Profile <small>context used only to tailor advice — never shown to anyone, not used in any budget math</small></h2>
     <div class="grid-2">
       <div>
         ${field("Birth year" + (age != null ? ` (age ~${age})` : ""), `<input type="number" step="1" min="1900" max="2100" id="pf_birth_year" placeholder="e.g. 1997" value="${p.birth_year ?? ""}" />`)}
         ${field("Employment status", sel("pf_employment_status", [["", "—"], ["w2", "W-2 employee"], ["self_employed", "Self-employed"], ["unemployed", "Unemployed"], ["retired", "Retired"], ["other", "Other"]], p.employment_status))}
-        ${field("W2 annual income (gross)", `<input type="number" step="0.01" id="pf_w2_income" value="${p.w2_income ?? ""}" />`)}
-        ${field("Other recurring investment income <span class='muted'>(C-corp dividends, K-1 LLC distributions, etc. — passive, no self-employment tax, but usually no withholding so quarterly estimated taxes may apply, and it doesn't count as earned income for IRA/401k limits)</span>", `<input type="number" step="0.01" id="pf_investment_income" value="${p.investment_income ?? ""}" />`)}
         ${field("Pay frequency", sel("pf_pay_frequency", [["", "—"], ["weekly", "Weekly"], ["biweekly", "Biweekly"], ["semimonthly", "Semimonthly"], ["monthly", "Monthly"]], p.pay_frequency))}
         ${field("Filing status", sel("pf_filing_status", [["", "—"], ["single", "Single"], ["married_joint", "Married filing jointly"], ["married_separate", "Married filing separately"], ["head_of_household", "Head of household"]], p.filing_status))}
         ${field("State (2-letter)", `<input type="text" id="pf_state" maxlength="2" style="width:60px;text-transform:uppercase;" value="${esc(p.state || "")}" />`)}
@@ -790,14 +852,14 @@ function renderProfile() {
   </div>`;
 }
 async function wireProfile() {
+  wireIncomeSources();
+  wireAutosave();
   document.getElementById("saveProfileBtn").onclick = async () => {
     const val = (id) => document.getElementById(id).value;
     const payload = {
       user_id: state.user.id,
       birth_year: val("pf_birth_year") ? parseInt(val("pf_birth_year"), 10) : null,
       employment_status: val("pf_employment_status") || null,
-      w2_income: val("pf_w2_income") ? parseFloat(val("pf_w2_income")) : null,
-      investment_income: val("pf_investment_income") ? parseFloat(val("pf_investment_income")) : null,
       pay_frequency: val("pf_pay_frequency") || null,
       filing_status: val("pf_filing_status") || null,
       state: val("pf_state").toUpperCase() || null,
