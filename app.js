@@ -775,30 +775,45 @@ const INCOME_PAY_TYPES = {
   regular: "Regular / recurring",
   bonus: "Bonus / one-time",
 };
+const INCOME_FREQUENCIES = {
+  annual: { label: "Annual (1x/yr)", perYear: 1 },
+  semiannual: { label: "Semi-annual (2x/yr)", perYear: 2 },
+  quarterly: { label: "Quarterly (4x/yr)", perYear: 4 },
+  monthly: { label: "Monthly (12x/yr)", perYear: 12 },
+  biweekly: { label: "Biweekly (26x/yr)", perYear: 26 },
+  weekly: { label: "Weekly (52x/yr)", perYear: 52 },
+  one_time: { label: "One-time / ad hoc", perYear: 1 },
+};
+function incomeAnnualAmount(s) {
+  return Number(s.amount) * (INCOME_FREQUENCIES[s.frequency]?.perYear ?? 1);
+}
 function renderIncomeSources() {
   const rows = state.incomeSources.filter((s) => !s.is_archived);
-  const total = rows.reduce((s, r) => s + Number(r.amount), 0);
-  const earned = rows.filter((r) => INCOME_TREATMENTS[r.treatment]?.earned).reduce((s, r) => s + Number(r.amount), 0);
-  const seTax = rows.filter((r) => INCOME_TREATMENTS[r.treatment]?.seTax).reduce((s, r) => s + Number(r.amount), 0);
-  const bonus = rows.filter((r) => r.pay_type === "bonus").reduce((s, r) => s + Number(r.amount), 0);
+  const total = rows.reduce((s, r) => s + incomeAnnualAmount(r), 0);
+  const earned = rows.filter((r) => INCOME_TREATMENTS[r.treatment]?.earned).reduce((s, r) => s + incomeAnnualAmount(r), 0);
+  const seTax = rows.filter((r) => INCOME_TREATMENTS[r.treatment]?.seTax).reduce((s, r) => s + incomeAnnualAmount(r), 0);
+  const bonus = rows.filter((r) => r.pay_type === "bonus").reduce((s, r) => s + incomeAnnualAmount(r), 0);
   const regular = total - bonus;
   const tr = rows.map((s) => `<tr>
     <td><input class="cell" data-table="income_sources" data-id="${s.id}" data-field="name" value="${esc(s.name)}" /></td>
     <td class="num"><input class="cell num-input" data-table="income_sources" data-id="${s.id}" data-field="amount" data-cast="number" type="number" step="0.01" value="${s.amount}" style="min-width:100px;" /></td>
+    <td><select class="cell" data-table="income_sources" data-id="${s.id}" data-field="frequency">${Object.entries(INCOME_FREQUENCIES).map(([v, m]) => `<option value="${v}" ${v === s.frequency ? "selected" : ""}>${m.label}</option>`).join("")}</select></td>
+    <td><input class="cell" data-table="income_sources" data-id="${s.id}" data-field="next_payment_date" type="date" value="${s.next_payment_date || ""}" style="min-width:140px;" /></td>
     <td><select class="cell" data-table="income_sources" data-id="${s.id}" data-field="pay_type">${Object.entries(INCOME_PAY_TYPES).map(([v, l]) => `<option value="${v}" ${v === s.pay_type ? "selected" : ""}>${l}</option>`).join("")}</select></td>
     <td><select class="cell" data-table="income_sources" data-id="${s.id}" data-field="treatment">${Object.entries(INCOME_TREATMENTS).map(([v, m]) => `<option value="${v}" ${v === s.treatment ? "selected" : ""}>${m.label}</option>`).join("")}</select></td>
+    <td class="num muted">${fmtMoney(incomeAnnualAmount(s))}</td>
     <td class="row-actions"><button class="icon-btn" data-archive-income="${s.id}" title="Archive">&#128465;</button></td>
   </tr>`).join("");
   return `
   <div class="card">
-    <h2>Income sources <small>add each paycheck, bonus, dividend, K-1, etc. — pay type and tax treatment drive the notes below</small></h2>
+    <h2>Income sources <small>add each paycheck, bonus, dividend, K-1, etc. — amount is per payment, not per year; for a one-off payment use "One-time / ad hoc"</small></h2>
     <div style="overflow-x:auto;">
-    <table style="min-width:720px;"><thead><tr><th style="min-width:180px;">Source</th><th class="num" style="min-width:110px;">Est. annual amount</th><th style="min-width:150px;">Pay type</th><th style="min-width:160px;">Tax treatment</th><th></th></tr></thead>
-    <tbody>${tr || `<tr><td colspan="5" class="empty-hint">No income sources yet.</td></tr>`}</tbody></table>
+    <table style="min-width:980px;"><thead><tr><th style="min-width:180px;">Source</th><th class="num" style="min-width:100px;">Amount / payment</th><th style="min-width:140px;">Frequency</th><th style="min-width:140px;">Next payment</th><th style="min-width:150px;">Pay type</th><th style="min-width:160px;">Tax treatment</th><th class="num" style="min-width:90px;">≈ Annual</th><th></th></tr></thead>
+    <tbody>${tr || `<tr><td colspan="8" class="empty-hint">No income sources yet.</td></tr>`}</tbody></table>
     </div>
     <button class="btn secondary" id="addIncomeSource" style="margin-top:8px;">+ Add income source</button>
     <div class="grid-3" style="margin-top:14px;">
-      <div class="stat"><div class="label">Total est. income</div><div class="value">${fmtMoney(total)}</div></div>
+      <div class="stat"><div class="label">Total est. annual income</div><div class="value">${fmtMoney(total)}</div></div>
       <div class="stat"><div class="label">Regular (safe to budget monthly)</div><div class="value">${fmtMoney(regular)}</div></div>
       <div class="stat"><div class="label">Bonus (treat as lump-sum, not baseline)</div><div class="value">${fmtMoney(bonus)}</div></div>
     </div>
@@ -810,7 +825,7 @@ function renderIncomeSources() {
 }
 function wireIncomeSources() {
   document.getElementById("addIncomeSource").onclick = async () => {
-    const r = await insertRow("income_sources", { name: "New income source", amount: 0, treatment: "w2", pay_type: "regular", sort_order: state.incomeSources.length });
+    const r = await insertRow("income_sources", { name: "New income source", amount: 0, treatment: "w2", pay_type: "regular", frequency: "annual", sort_order: state.incomeSources.length });
     if (r) { state.incomeSources.push(r); renderTab(); }
   };
   document.querySelectorAll("[data-archive-income]").forEach((b) => b.onclick = async () => {

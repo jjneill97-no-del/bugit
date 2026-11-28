@@ -126,7 +126,9 @@ create table if not exists income_sources (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
   name text not null,
-  amount numeric(14,2) not null default 0,
+  amount numeric(14,2) not null default 0,  -- per payment, not per year — see frequency
+  frequency text not null default 'annual' check (frequency in ('annual','semiannual','quarterly','monthly','biweekly','weekly','one_time')),
+  next_payment_date date,
   pay_type text not null default 'regular' check (pay_type in ('regular','bonus')),
   treatment text not null default 'w2' check (treatment in ('w2','self_employment','k1_active','k1_passive','c_corp_dividend','interest','rental','other')),
   is_archived boolean not null default false,
