@@ -11,6 +11,7 @@ const state = {
   goals: [],
   profile: null,
   incomeSources: [],
+  expandedIncome: new Set(),
   tab: "dashboard",
   month: currentMonth(),
   importPreview: null, // { columns, mapping, rows, accountId }
@@ -787,6 +788,9 @@ const INCOME_FREQUENCIES = {
 function incomeAnnualAmount(s) {
   return Number(s.amount) * (INCOME_FREQUENCIES[s.frequency]?.perYear ?? 1);
 }
+function incomeDeductionsPerPayment(s) {
+  return Number(s.deduction_401k || 0) + Number(s.deduction_hsa || 0) + Number(s.deduction_other || 0);
+}
 function renderIncomeSources() {
   const rows = state.incomeSources.filter((s) => !s.is_archived);
   const total = rows.reduce((s, r) => s + incomeAnnualAmount(r), 0);
@@ -794,7 +798,42 @@ function renderIncomeSources() {
   const seTax = rows.filter((r) => INCOME_TREATMENTS[r.treatment]?.seTax).reduce((s, r) => s + incomeAnnualAmount(r), 0);
   const bonus = rows.filter((r) => r.pay_type === "bonus").reduce((s, r) => s + incomeAnnualAmount(r), 0);
   const regular = total - bonus;
-  const tr = rows.map((s) => `<tr>
+  const perYear = (s) => INCOME_FREQUENCIES[s.frequency]?.perYear ?? 1;
+  const annual401k = rows.reduce((s, r) => s + Number(r.deduction_401k || 0) * perYear(r), 0);
+  const annualHsa = rows.reduce((s, r) => s + Number(r.deduction_hsa || 0) * perYear(r), 0);
+  const w2Gross = rows.filter((r) => r.treatment === "w2").reduce((s, r) => s + incomeAnnualAmount(r), 0);
+  const p = state.profile || {};
+  const matchLimitBase = w2Gross * (Number(p.employer_match_limit_pct) || 0) / 100;
+  const matchedContribution = Math.min(annual401k, matchLimitBase);
+  const employerMatch = matchedContribution * (Number(p.employer_match_pct) || 0) / 100;
+  const hasMatchInfo = p.employer_match_pct != null && p.employer_match_limit_pct != null;
+  const limit401k = p.contribution_limit_401k != null ? Number(p.contribution_limit_401k) : null;
+  const limitHsa = p.contribution_limit_hsa != null ? Number(p.contribution_limit_hsa) : null;
+  const room401k = limit401k != null ? limit401k - annual401k : null;
+  const roomHsa = limitHsa != null ? limitHsa - annualHsa : null;
+
+  const tr = rows.map((s) => {
+    const expanded = state.expandedIncome.has(s.id);
+    const net = Number(s.amount) - incomeDeductionsPerPayment(s);
+    const detailRow = expanded ? `<tr class="income-detail">
+      <td></td>
+      <td colspan="7">
+        <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end;padding:6px 0;">
+          <div><label class="muted" style="display:block;">401k (this paycheck)</label>
+            <div style="display:flex;gap:4px;align-items:center;">
+              <input class="cell num-input" id="ded401k_${s.id}" data-table="income_sources" data-id="${s.id}" data-field="deduction_401k" data-cast="number" type="number" step="0.01" value="${s.deduction_401k ?? 0}" style="width:95px;" />
+              <span class="muted">or</span>
+              <input type="number" step="0.1" placeholder="%" data-pct401k-of="${s.id}" style="width:50px;" />
+              <span class="muted">%</span>
+            </div>
+          </div>
+          <div><label class="muted" style="display:block;">HSA (this paycheck)</label><input class="cell num-input" data-table="income_sources" data-id="${s.id}" data-field="deduction_hsa" data-cast="number" type="number" step="0.01" value="${s.deduction_hsa ?? 0}" style="width:110px;" /></div>
+          <div><label class="muted" style="display:block;">Other pre-tax (insurance, etc.)</label><input class="cell num-input" data-table="income_sources" data-id="${s.id}" data-field="deduction_other" data-cast="number" type="number" step="0.01" value="${s.deduction_other ?? 0}" style="width:110px;" /></div>
+          <div class="muted">Net this paycheck: <strong>${fmtMoney(net)}</strong> (excludes tax withholding)</div>
+        </div>
+      </td>
+    </tr>` : "";
+    return `<tr>
     <td><input class="cell" data-table="income_sources" data-id="${s.id}" data-field="name" value="${esc(s.name)}" /></td>
     <td class="num"><input class="cell num-input" data-table="income_sources" data-id="${s.id}" data-field="amount" data-cast="number" type="number" step="0.01" value="${s.amount}" style="min-width:100px;" /></td>
     <td><select class="cell" data-table="income_sources" data-id="${s.id}" data-field="frequency">${Object.entries(INCOME_FREQUENCIES).map(([v, m]) => `<option value="${v}" ${v === s.frequency ? "selected" : ""}>${m.label}</option>`).join("")}</select></td>
@@ -802,25 +841,39 @@ function renderIncomeSources() {
     <td><select class="cell" data-table="income_sources" data-id="${s.id}" data-field="pay_type">${Object.entries(INCOME_PAY_TYPES).map(([v, l]) => `<option value="${v}" ${v === s.pay_type ? "selected" : ""}>${l}</option>`).join("")}</select></td>
     <td><select class="cell" data-table="income_sources" data-id="${s.id}" data-field="treatment">${Object.entries(INCOME_TREATMENTS).map(([v, m]) => `<option value="${v}" ${v === s.treatment ? "selected" : ""}>${m.label}</option>`).join("")}</select></td>
     <td class="num muted">${fmtMoney(incomeAnnualAmount(s))}</td>
-    <td class="row-actions"><button class="icon-btn" data-archive-income="${s.id}" title="Archive">&#128465;</button></td>
-  </tr>`).join("");
+    <td class="row-actions">
+      <button class="icon-btn" data-toggle-deductions="${s.id}" title="401k / HSA / other deductions">${expanded ? "▾" : "▸"}</button>
+      <button class="icon-btn" data-archive-income="${s.id}" title="Archive">&#128465;</button>
+    </td>
+  </tr>${detailRow}`;
+  }).join("");
   return `
   <div class="card">
-    <h2>Income sources <small>add each paycheck, bonus, dividend, K-1, etc. — amount is per payment, not per year; for a one-off payment use "One-time / ad hoc"</small></h2>
+    <h2>Income sources <small>amount is GROSS pay, per payment — your bank deposit will be lower (deductions + tax withholding); click ▸ to log 401k/HSA/other deductions per paycheck</small></h2>
     <div style="overflow-x:auto;">
-    <table style="min-width:980px;"><thead><tr><th style="min-width:180px;">Source</th><th class="num" style="min-width:100px;">Amount / payment</th><th style="min-width:140px;">Frequency</th><th style="min-width:140px;">Next payment</th><th style="min-width:150px;">Pay type</th><th style="min-width:160px;">Tax treatment</th><th class="num" style="min-width:90px;">≈ Annual</th><th></th></tr></thead>
+    <table style="min-width:980px;"><thead><tr><th style="min-width:180px;">Source</th><th class="num" style="min-width:100px;">Amount / payment</th><th style="min-width:140px;">Frequency</th><th style="min-width:140px;">Next payment</th><th style="min-width:150px;">Pay type</th><th style="min-width:160px;">Tax treatment</th><th class="num" style="min-width:90px;">≈ Annual (gross)</th><th></th></tr></thead>
     <tbody>${tr || `<tr><td colspan="8" class="empty-hint">No income sources yet.</td></tr>`}</tbody></table>
     </div>
     <button class="btn secondary" id="addIncomeSource" style="margin-top:8px;">+ Add income source</button>
     <div class="grid-3" style="margin-top:14px;">
-      <div class="stat"><div class="label">Total est. annual income</div><div class="value">${fmtMoney(total)}</div></div>
+      <div class="stat"><div class="label">Total est. annual income (gross)</div><div class="value">${fmtMoney(total)}</div></div>
       <div class="stat"><div class="label">Regular (safe to budget monthly)</div><div class="value">${fmtMoney(regular)}</div></div>
       <div class="stat"><div class="label">Bonus (treat as lump-sum, not baseline)</div><div class="value">${fmtMoney(bonus)}</div></div>
     </div>
-    <div class="grid-2" style="margin-top:10px;">
+    <div class="grid-3" style="margin-top:10px;">
       <div class="stat"><div class="label">Earned (counts for IRA/401k)</div><div class="value">${fmtMoney(earned)}</div></div>
       <div class="stat"><div class="label">Subject to self-employment tax</div><div class="value">${fmtMoney(seTax)}</div></div>
+      <div class="stat"><div class="label">Est. employer 401k match (annual)${hasMatchInfo ? "" : " <span class='muted'>— set below</span>"}</div><div class="value">${fmtMoney(employerMatch)}</div></div>
     </div>
+    <div class="grid-2" style="margin-top:10px;">
+      <div class="stat"><div class="label">Your 401k contributions (annual)</div><div class="value">${fmtMoney(annual401k)}</div>
+        ${limit401k != null ? `<div class="muted">of ${fmtMoney(limit401k)} limit — <strong style="color:var(--${room401k >= 0 ? "good" : "bad"})">${room401k >= 0 ? fmtMoney(room401k) + " room left" : fmtMoney(-room401k) + " OVER limit"}</strong></div>` : `<div class="muted">set your annual limit below to see room left</div>`}
+      </div>
+      <div class="stat"><div class="label">Your HSA contributions (annual)</div><div class="value">${fmtMoney(annualHsa)}</div>
+        ${limitHsa != null ? `<div class="muted">of ${fmtMoney(limitHsa)} limit — <strong style="color:var(--${roomHsa >= 0 ? "good" : "bad"})">${roomHsa >= 0 ? fmtMoney(roomHsa) + " room left" : fmtMoney(-roomHsa) + " OVER limit"}</strong></div>` : `<div class="muted">set your annual limit below to see room left</div>`}
+      </div>
+    </div>
+    <p class="muted" style="margin-top:10px;">These are pre-tax payroll deductions only — actual take-home will be lower still after tax withholding. 401k/HSA contributions never hit your bank account, so update those account balances directly in Accounts &amp; Allocation when you see them post.</p>
   </div>`;
 }
 function wireIncomeSources() {
@@ -828,6 +881,19 @@ function wireIncomeSources() {
     const r = await insertRow("income_sources", { name: "New income source", amount: 0, treatment: "w2", pay_type: "regular", frequency: "annual", sort_order: state.incomeSources.length });
     if (r) { state.incomeSources.push(r); renderTab(); }
   };
+  document.querySelectorAll("[data-pct401k-of]").forEach((pctInput) => pctInput.onchange = () => {
+    const id = pctInput.dataset.pct401kOf;
+    const s = state.incomeSources.find((x) => x.id === id);
+    if (!s) return;
+    const dollarInput = document.getElementById(`ded401k_${id}`);
+    dollarInput.value = (Number(pctInput.value || 0) / 100 * Number(s.amount)).toFixed(2);
+    dollarInput.dispatchEvent(new Event("change"));
+  });
+  document.querySelectorAll("[data-toggle-deductions]").forEach((b) => b.onclick = () => {
+    const id = b.dataset.toggleDeductions;
+    if (state.expandedIncome.has(id)) state.expandedIncome.delete(id); else state.expandedIncome.add(id);
+    renderTab();
+  });
   document.querySelectorAll("[data-archive-income]").forEach((b) => b.onclick = async () => {
     const id = b.dataset.archiveIncome;
     if (await updateRow("income_sources", id, { is_archived: true })) {
@@ -859,7 +925,9 @@ function renderProfile() {
         ${field("Target retirement age", `<input type="number" step="1" id="pf_retirement_target_age" value="${p.retirement_target_age ?? ""}" />`)}
         ${field("Employer 401k match — matches this % of your contribution", `<input type="number" step="0.1" id="pf_employer_match_pct" value="${p.employer_match_pct ?? ""}" />`)}
         ${field("...up to this % of salary contributed", `<input type="number" step="0.1" id="pf_employer_match_limit_pct" value="${p.employer_match_limit_pct ?? ""}" />`)}
+        ${field("401k annual contribution limit <span class='muted'>(this year's IRS elective-deferral limit — check irs.gov, it changes yearly)</span>", `<input type="number" step="1" id="pf_contribution_limit_401k" value="${p.contribution_limit_401k ?? ""}" />`)}
         ${field("On an HSA-eligible health plan?", `<input type="checkbox" id="pf_hsa_eligible" ${p.hsa_eligible ? "checked" : ""} />`)}
+        ${field("HSA annual contribution limit <span class='muted'>(this year's IRS limit — self-only vs family differ)</span>", `<input type="number" step="1" id="pf_contribution_limit_hsa" value="${p.contribution_limit_hsa ?? ""}" />`)}
         ${field("Notes (debts/rates, upcoming plans, anything else)", `<textarea id="pf_notes" rows="4" style="width:100%;">${esc(p.notes || "")}</textarea>`)}
       </div>
     </div>
@@ -883,7 +951,9 @@ async function wireProfile() {
       retirement_target_age: val("pf_retirement_target_age") ? parseInt(val("pf_retirement_target_age"), 10) : null,
       employer_match_pct: val("pf_employer_match_pct") ? parseFloat(val("pf_employer_match_pct")) : null,
       employer_match_limit_pct: val("pf_employer_match_limit_pct") ? parseFloat(val("pf_employer_match_limit_pct")) : null,
+      contribution_limit_401k: val("pf_contribution_limit_401k") ? parseFloat(val("pf_contribution_limit_401k")) : null,
       hsa_eligible: document.getElementById("pf_hsa_eligible").checked,
+      contribution_limit_hsa: val("pf_contribution_limit_hsa") ? parseFloat(val("pf_contribution_limit_hsa")) : null,
       notes: val("pf_notes") || null,
       updated_at: new Date().toISOString(),
     };

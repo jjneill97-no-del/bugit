@@ -102,7 +102,9 @@ create table if not exists profile (
   retirement_target_age int,
   employer_match_pct numeric(5,2),        -- employer matches this % of your contribution...
   employer_match_limit_pct numeric(5,2),  -- ...up to this % of your salary contributed
+  contribution_limit_401k numeric(14,2),  -- this year's IRS elective-deferral limit (user-entered, changes yearly)
   hsa_eligible boolean not null default false,
+  contribution_limit_hsa numeric(14,2),   -- this year's IRS HSA limit (user-entered, self-only vs family differ)
   notes text,
   updated_at timestamptz not null default now()
 );
@@ -131,6 +133,9 @@ create table if not exists income_sources (
   next_payment_date date,
   pay_type text not null default 'regular' check (pay_type in ('regular','bonus')),
   treatment text not null default 'w2' check (treatment in ('w2','self_employment','k1_active','k1_passive','c_corp_dividend','interest','rental','other')),
+  deduction_401k numeric(14,2) not null default 0,   -- pre-tax, per payment — never hits the bank account
+  deduction_hsa numeric(14,2) not null default 0,    -- pre-tax, per payment — never hits the bank account
+  deduction_other numeric(14,2) not null default 0,  -- other pre-tax (health/dental/vision insurance, etc.)
   is_archived boolean not null default false,
   sort_order int not null default 0,
   created_at timestamptz not null default now()
