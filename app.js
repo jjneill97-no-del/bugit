@@ -794,6 +794,19 @@ function incomePerPaymentAmount(s) {
 function incomeDeductionsPerPayment(s) {
   return Number(s.deduction_401k || 0) + Number(s.deduction_hsa || 0) + Number(s.deduction_other || 0);
 }
+// FICA (Social Security + Medicare) wages exclude HSA/other cafeteria-plan pre-tax deductions, but NOT
+// traditional 401k — 401k deferrals reduce federal/state taxable wages, not FICA wages.
+function incomeFicaWages(s) {
+  return incomePerPaymentAmount(s) - Number(s.deduction_hsa || 0) - Number(s.deduction_other || 0);
+}
+function incomeTaxableWages(s) {
+  return incomePerPaymentAmount(s) - incomeDeductionsPerPayment(s);
+}
+function additionalMedicareThreshold(filingStatus) {
+  if (filingStatus === "married_joint") return 250000;
+  if (filingStatus === "married_separate") return 125000;
+  return 200000; // single / head_of_household / unset
+}
 function renderIncomeSources() {
   const rows = state.incomeSources.filter((s) => !s.is_archived);
   const total = rows.reduce((s, r) => s + incomeAnnualAmount(r), 0);
@@ -815,9 +828,30 @@ function renderIncomeSources() {
   const room401k = limit401k != null ? limit401k - annual401k : null;
   const roomHsa = limitHsa != null ? limitHsa - annualHsa : null;
 
+  const w2Rows = rows.filter((r) => r.treatment === "w2");
+  const ficaWagesAnnual = w2Rows.reduce((s, r) => s + incomeFicaWages(r) * perYear(r), 0);
+  const ssWageBase = p.ss_wage_base != null ? Number(p.ss_wage_base) : null;
+  const ssAnnual = 0.062 * (ssWageBase != null ? Math.min(ficaWagesAnnual, ssWageBase) : ficaWagesAnnual);
+  const medThreshold = additionalMedicareThreshold(p.filing_status);
+  const medicareAnnual = 0.0145 * ficaWagesAnnual + 0.009 * Math.max(0, ficaWagesAnnual - medThreshold);
+  const withholdingPct = (s) => s.pay_type === "bonus"
+    ? { fed: Number(p.supplemental_fed_withholding_pct) || 0, state: Number(p.supplemental_state_withholding_pct) || 0 }
+    : { fed: Number(p.fed_withholding_pct) || 0, state: Number(p.state_withholding_pct) || 0 };
+  const fedWithholdingAnnual = w2Rows.reduce((s, r) => s + (withholdingPct(r).fed / 100) * incomeTaxableWages(r) * perYear(r), 0);
+  const stateWithholdingAnnual = w2Rows.reduce((s, r) => s + (withholdingPct(r).state / 100) * incomeTaxableWages(r) * perYear(r), 0);
+  const w2PretaxAnnual = w2Rows.reduce((s, r) => s + incomeDeductionsPerPayment(r) * perYear(r), 0);
+  const netTakeHomeAnnual = w2Gross - w2PretaxAnnual - ssAnnual - medicareAnnual - fedWithholdingAnnual - stateWithholdingAnnual;
+  const hasWithholdingInfo = p.fed_withholding_pct != null || p.state_withholding_pct != null;
+
   const tr = rows.map((s) => {
     const expanded = state.expandedIncome.has(s.id);
-    const net = incomePerPaymentAmount(s) - incomeDeductionsPerPayment(s);
+    const isW2 = s.treatment === "w2";
+    const wPct = withholdingPct(s);
+    const ssThis = isW2 ? 0.062 * incomeFicaWages(s) : 0;
+    const medThis = isW2 ? 0.0145 * incomeFicaWages(s) : 0;
+    const fedThis = isW2 ? (wPct.fed / 100) * incomeTaxableWages(s) : 0;
+    const stateThis = isW2 ? (wPct.state / 100) * incomeTaxableWages(s) : 0;
+    const net = incomePerPaymentAmount(s) - incomeDeductionsPerPayment(s) - ssThis - medThis - fedThis - stateThis;
     const detailRow = expanded ? `<tr class="income-detail">
       <td></td>
       <td colspan="7">
@@ -832,8 +866,9 @@ function renderIncomeSources() {
           </div>
           <div><label class="muted" style="display:block;">HSA (this paycheck)</label><input class="cell num-input" data-table="income_sources" data-id="${s.id}" data-field="deduction_hsa" data-cast="number" type="number" step="0.01" value="${s.deduction_hsa ?? 0}" style="width:110px;" /></div>
           <div><label class="muted" style="display:block;">Other pre-tax (insurance, etc.)</label><input class="cell num-input" data-table="income_sources" data-id="${s.id}" data-field="deduction_other" data-cast="number" type="number" step="0.01" value="${s.deduction_other ?? 0}" style="width:110px;" /></div>
-          <div class="muted">Net this paycheck: <strong>${fmtMoney(net)}</strong> (excludes tax withholding)</div>
         </div>
+        ${isW2 ? `<div class="muted" style="padding:4px 0 8px;">Est. Social Security ${fmtMoney(ssThis)} &middot; Medicare ${fmtMoney(medThis)} &middot; Federal w/h ${fmtMoney(fedThis)} (${wPct.fed}%) &middot; State w/h ${fmtMoney(stateThis)} (${wPct.state}%)</div>` : ""}
+        <div class="muted">Net this paycheck: <strong>${fmtMoney(net)}</strong>${isW2 ? "" : " (pre-tax deductions only — no payroll tax estimate for this treatment)"}</div>
       </td>
     </tr>` : "";
     return `<tr>
@@ -876,7 +911,14 @@ function renderIncomeSources() {
         ${limitHsa != null ? `<div class="muted">of ${fmtMoney(limitHsa)} limit — <strong style="color:var(--${roomHsa >= 0 ? "good" : "bad"})">${roomHsa >= 0 ? fmtMoney(roomHsa) + " room left" : fmtMoney(-roomHsa) + " OVER limit"}</strong></div>` : `<div class="muted">set your annual limit below to see room left</div>`}
       </div>
     </div>
-    <p class="muted" style="margin-top:10px;">These are pre-tax payroll deductions only — actual take-home will be lower still after tax withholding. 401k/HSA contributions never hit your bank account, so update those account balances directly in Accounts &amp; Allocation when you see them post.</p>
+    <h2 style="margin-top:18px;">W2 payroll taxes (est.) <small>Social Security/Medicare computed directly; federal/state use the withholding % you set below</small></h2>
+    <div class="grid-3">
+      <div class="stat"><div class="label">Social Security (annual)</div><div class="value">${fmtMoney(ssAnnual)}</div>${ssWageBase != null ? `<div class="muted">capped at ${fmtMoney(ssWageBase)} wage base</div>` : `<div class="muted">no wage base cap set below</div>`}</div>
+      <div class="stat"><div class="label">Medicare (annual)</div><div class="value">${fmtMoney(medicareAnnual)}</div><div class="muted">incl. 0.9% surtax over ${fmtMoney(medThreshold)}</div></div>
+      <div class="stat"><div class="label">Federal + state withholding (annual)${hasWithholdingInfo ? "" : " <span class='muted'>— set % below</span>"}</div><div class="value">${fmtMoney(fedWithholdingAnnual + stateWithholdingAnnual)}</div></div>
+    </div>
+    <div class="stat" style="margin-top:10px;"><div class="label">Est. net take-home from W2 sources (annual)</div><div class="value">${fmtMoney(netTakeHomeAnnual)}</div></div>
+    <p class="muted" style="margin-top:10px;">401k/HSA contributions never hit your bank account — update those account balances directly in Accounts &amp; Allocation when you see them post. Non-W2 income (K-1, dividends, interest, self-employment) isn't payroll-withheld here; budget for quarterly estimated taxes separately.</p>
   </div>`;
 }
 function wireIncomeSources() {
@@ -931,6 +973,11 @@ function renderProfile() {
         ${field("401k annual contribution limit <span class='muted'>(this year's IRS elective-deferral limit — check irs.gov, it changes yearly)</span>", `<input type="number" step="1" id="pf_contribution_limit_401k" value="${p.contribution_limit_401k ?? ""}" />`)}
         ${field("On an HSA-eligible health plan?", `<input type="checkbox" id="pf_hsa_eligible" ${p.hsa_eligible ? "checked" : ""} />`)}
         ${field("HSA annual contribution limit <span class='muted'>(this year's IRS limit — self-only vs family differ)</span>", `<input type="number" step="1" id="pf_contribution_limit_hsa" value="${p.contribution_limit_hsa ?? ""}" />`)}
+        ${field("Social Security wage base <span class='muted'>(this year's IRS cap — SS tax stops above this)</span>", `<input type="number" step="1" id="pf_ss_wage_base" value="${p.ss_wage_base ?? ""}" />`)}
+        ${field("Regular paycheck federal withholding % <span class='muted'>(read it off a real paystub for accuracy)</span>", `<input type="number" step="0.1" id="pf_fed_withholding_pct" value="${p.fed_withholding_pct ?? ""}" />`)}
+        ${field("Regular paycheck state withholding %", `<input type="number" step="0.1" id="pf_state_withholding_pct" value="${p.state_withholding_pct ?? ""}" />`)}
+        ${field("Bonus/supplemental federal withholding % <span class='muted'>(flat supplemental rate, commonly 22% — confirm on your bonus paystub)</span>", `<input type="number" step="0.1" id="pf_supplemental_fed_withholding_pct" value="${p.supplemental_fed_withholding_pct ?? ""}" />`)}
+        ${field("Bonus/supplemental state withholding %", `<input type="number" step="0.1" id="pf_supplemental_state_withholding_pct" value="${p.supplemental_state_withholding_pct ?? ""}" />`)}
         ${field("Notes (debts/rates, upcoming plans, anything else)", `<textarea id="pf_notes" rows="4" style="width:100%;">${esc(p.notes || "")}</textarea>`)}
       </div>
     </div>
@@ -957,6 +1004,11 @@ async function wireProfile() {
       contribution_limit_401k: val("pf_contribution_limit_401k") ? parseFloat(val("pf_contribution_limit_401k")) : null,
       hsa_eligible: document.getElementById("pf_hsa_eligible").checked,
       contribution_limit_hsa: val("pf_contribution_limit_hsa") ? parseFloat(val("pf_contribution_limit_hsa")) : null,
+      ss_wage_base: val("pf_ss_wage_base") ? parseFloat(val("pf_ss_wage_base")) : null,
+      fed_withholding_pct: val("pf_fed_withholding_pct") ? parseFloat(val("pf_fed_withholding_pct")) : null,
+      state_withholding_pct: val("pf_state_withholding_pct") ? parseFloat(val("pf_state_withholding_pct")) : null,
+      supplemental_fed_withholding_pct: val("pf_supplemental_fed_withholding_pct") ? parseFloat(val("pf_supplemental_fed_withholding_pct")) : null,
+      supplemental_state_withholding_pct: val("pf_supplemental_state_withholding_pct") ? parseFloat(val("pf_supplemental_state_withholding_pct")) : null,
       notes: val("pf_notes") || null,
       updated_at: new Date().toISOString(),
     };

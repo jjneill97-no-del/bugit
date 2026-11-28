@@ -105,6 +105,11 @@ create table if not exists profile (
   contribution_limit_401k numeric(14,2),  -- this year's IRS elective-deferral limit (user-entered, changes yearly)
   hsa_eligible boolean not null default false,
   contribution_limit_hsa numeric(14,2),   -- this year's IRS HSA limit (user-entered, self-only vs family differ)
+  ss_wage_base numeric(14,2),             -- this year's Social Security wage base cap (user-entered, changes yearly)
+  fed_withholding_pct numeric(5,2),       -- regular-paycheck effective federal withholding %, read off a real paystub
+  state_withholding_pct numeric(5,2),     -- regular-paycheck effective state withholding %
+  supplemental_fed_withholding_pct numeric(5,2),   -- flat federal rate applied to bonus/supplemental wages
+  supplemental_state_withholding_pct numeric(5,2), -- flat state rate applied to bonus/supplemental wages
   notes text,
   updated_at timestamptz not null default now()
 );
