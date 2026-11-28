@@ -770,7 +770,8 @@ function renderProfile() {
       <div>
         ${field("Birth year" + (age != null ? ` (age ~${age})` : ""), `<input type="number" step="1" min="1900" max="2100" id="pf_birth_year" placeholder="e.g. 1997" value="${p.birth_year ?? ""}" />`)}
         ${field("Employment status", sel("pf_employment_status", [["", "—"], ["w2", "W-2 employee"], ["self_employed", "Self-employed"], ["unemployed", "Unemployed"], ["retired", "Retired"], ["other", "Other"]], p.employment_status))}
-        ${field("Annual income (gross)", `<input type="number" step="0.01" id="pf_annual_income" value="${p.annual_income ?? ""}" />`)}
+        ${field("W2 annual income (gross)", `<input type="number" step="0.01" id="pf_w2_income" value="${p.w2_income ?? ""}" />`)}
+        ${field("Other recurring investment income <span class='muted'>(C-corp dividends, K-1 LLC distributions, etc. — passive, no self-employment tax, but usually no withholding so quarterly estimated taxes may apply, and it doesn't count as earned income for IRA/401k limits)</span>", `<input type="number" step="0.01" id="pf_investment_income" value="${p.investment_income ?? ""}" />`)}
         ${field("Pay frequency", sel("pf_pay_frequency", [["", "—"], ["weekly", "Weekly"], ["biweekly", "Biweekly"], ["semimonthly", "Semimonthly"], ["monthly", "Monthly"]], p.pay_frequency))}
         ${field("Filing status", sel("pf_filing_status", [["", "—"], ["single", "Single"], ["married_joint", "Married filing jointly"], ["married_separate", "Married filing separately"], ["head_of_household", "Head of household"]], p.filing_status))}
         ${field("State (2-letter)", `<input type="text" id="pf_state" maxlength="2" style="width:60px;text-transform:uppercase;" value="${esc(p.state || "")}" />`)}
@@ -795,7 +796,8 @@ async function wireProfile() {
       user_id: state.user.id,
       birth_year: val("pf_birth_year") ? parseInt(val("pf_birth_year"), 10) : null,
       employment_status: val("pf_employment_status") || null,
-      annual_income: val("pf_annual_income") ? parseFloat(val("pf_annual_income")) : null,
+      w2_income: val("pf_w2_income") ? parseFloat(val("pf_w2_income")) : null,
+      investment_income: val("pf_investment_income") ? parseFloat(val("pf_investment_income")) : null,
       pay_frequency: val("pf_pay_frequency") || null,
       filing_status: val("pf_filing_status") || null,
       state: val("pf_state").toUpperCase() || null,

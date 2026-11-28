@@ -94,7 +94,8 @@ create table if not exists profile (
   user_id uuid primary key references auth.users(id) on delete cascade,
   birth_year int,                         -- year only, not full DOB — less sensitive if ever breached
   employment_status text check (employment_status in ('w2','self_employed','unemployed','retired','other')),
-  annual_income numeric(14,2),
+  w2_income numeric(14,2),
+  investment_income numeric(14,2),        -- passive: C-corp dividends, K-1 LLC distributions, etc.
   pay_frequency text check (pay_frequency in ('weekly','biweekly','semimonthly','monthly')),
   filing_status text check (filing_status in ('single','married_joint','married_separate','head_of_household')),
   state text,
