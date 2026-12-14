@@ -444,21 +444,53 @@ function wireBudget() {
 
 // ───────────────────────────── shared autosave for .cell inputs ─────────────────────────────
 
+const AUTOSAVE_DEBOUNCE_MS = 700;
+const pendingAutosaveTimers = new WeakMap();
+// Re-render after an autosave without yanking focus/cursor away from whatever the
+// user is still typing in (autosave can fire while a field is still focused).
+function renderTabPreservingFocus() {
+  const active = document.activeElement;
+  let restore = null;
+  if (active && active.dataset && active.dataset.table) {
+    restore = { table: active.dataset.table, id: active.dataset.id, field: active.dataset.field, start: active.selectionStart, end: active.selectionEnd };
+  }
+  renderTab();
+  if (restore) {
+    const el = document.querySelector(`[data-table="${restore.table}"][data-id="${restore.id}"][data-field="${restore.field}"]`);
+    if (el) {
+      el.focus();
+      if (typeof el.setSelectionRange === "function" && restore.start != null) {
+        try { el.setSelectionRange(restore.start, restore.end); } catch {}
+      }
+    }
+  }
+}
 function wireAutosave() {
-  document.querySelectorAll("input.cell[data-table], select.cell[data-table]").forEach((input) => {
-    input.onchange = async () => {
+  document.querySelectorAll("input.cell[data-table], select.cell[data-table], textarea.cell[data-table]").forEach((input) => {
+    const commit = async () => {
       const { table, id, field, cast } = input.dataset;
-      let value = input.value;
+      let value = input.type === "checkbox" ? input.checked : input.value;
       if (cast === "number") value = parseFloat(value) || 0;
-      if (cast === "array") value = value.split(",").map((s) => s.trim()).filter(Boolean);
+      if (cast === "array") value = String(value).split(",").map((s) => s.trim()).filter(Boolean);
       const ok = await updateRow(table, id, { [field]: value });
       if (ok) {
         const list = { budget_categories: state.categories, accounts: state.accounts, goals: state.goals, income_sources: state.incomeSources }[table];
         const row = list && list.find((r) => r.id === id);
         if (row) row[field] = value;
-        renderTab();
+        toast("Saved");
+        renderTabPreservingFocus();
       }
     };
+    const continuousTyping = input.tagName === "TEXTAREA" || (input.tagName === "INPUT" && ["text", "number", "date"].includes(input.type));
+    if (continuousTyping) {
+      input.oninput = () => {
+        clearTimeout(pendingAutosaveTimers.get(input));
+        pendingAutosaveTimers.set(input, setTimeout(commit, AUTOSAVE_DEBOUNCE_MS));
+      };
+      input.onchange = () => { clearTimeout(pendingAutosaveTimers.get(input)); commit(); };
+    } else {
+      input.onchange = commit;
+    }
   });
 }
 
@@ -1096,6 +1128,7 @@ function renderIncomeSources() {
   </div>`;
 }
 function wireIncomeSources() {
+  wireAutosave();
   document.getElementById("addIncomeSource").onclick = async () => {
     const r = await insertRow("income_sources", { name: "New income source", amount: 0, treatment: "w2", pay_type: "regular", frequency: "annual", sort_order: state.incomeSources.length });
     if (r) { state.incomeSources.push(r); renderTab(); }
