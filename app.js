@@ -12,6 +12,7 @@ const state = {
   profile: null,
   incomeSources: [],
   expandedIncome: new Set(),
+  budgetWizardOpen: false,
   tab: "dashboard",
   month: currentMonth(),
   importPreview: null, // { columns, mapping, rows, accountId }
@@ -352,7 +353,7 @@ function renderBudget() {
   const income = cats.filter((c) => c.kind === "income");
   const expense = cats.filter((c) => c.kind === "expense");
   const taxCtx = buildIncomeTaxCtx();
-  const rows = (list) => list.map((c) => {
+  const rows = (list, showNecessity) => list.map((c) => {
     const linkedSrc = c.linked_income_source_id ? state.incomeSources.find((s) => s.id === c.linked_income_source_id && !s.is_archived) : null;
     const { amount: planned, approx } = categoryPlannedForMonth(c, state.month, taxCtx);
     const actualRaw = categoryActual(c.id, state.month);
@@ -367,6 +368,7 @@ function renderBudget() {
       <td class="num">${fmtMoney(actual)}</td>
       <td class="num ${variance >= 0 ? "good" : "bad"}" style="color:var(--${variance >= 0 ? "good" : "bad"})">${fmtMoney(variance)}</td>
       <td><input class="cell" data-table="budget_categories" data-id="${c.id}" data-field="keywords" data-cast="array" placeholder="match keywords, comma-sep" value="${esc((c.keywords || []).join(", "))}" /></td>
+      ${showNecessity ? `<td>${necessityPill(c)}</td>` : ""}
       <td class="row-actions"><button class="icon-btn" data-archive-cat="${c.id}" title="Archive">&#128465;</button></td>
     </tr>`;
   }).join("");
@@ -382,13 +384,53 @@ function renderBudget() {
     </div>
     <p class="muted" style="margin-top:6px;">Synced categories compute their planned amount from each income source's amount, frequency, and next payment date — net of 401k/HSA/other deductions and estimated taxes. "(approx)" means the source has no next-payment date set, so its annual total is just spread evenly across months instead of landing in its real month.</p>
     <h2 style="margin-top:20px;">Expenses</h2>
-    <table><thead><tr><th>Category</th><th class="num">Planned</th><th class="num">Actual</th><th class="num">Variance</th><th>Auto-match keywords</th><th></th></tr></thead>
-    <tbody>${rows(expense) || `<tr><td colspan="6" class="empty-hint">No expense categories.</td></tr>`}</tbody></table>
-    <button class="btn secondary" id="addExpenseCat" style="margin-top:8px;">+ Add expense category</button>
+    <table><thead><tr><th>Category</th><th class="num">Planned</th><th class="num">Actual</th><th class="num">Variance</th><th>Auto-match keywords</th><th>Type</th><th></th></tr></thead>
+    <tbody>${rows(expense, true) || `<tr><td colspan="7" class="empty-hint">No expense categories.</td></tr>`}</tbody></table>
+    <div style="display:flex;gap:8px;margin-top:8px;">
+      <button class="btn secondary" id="addExpenseCat">+ Add expense category</button>
+      <button class="btn secondary" id="openBudgetWizard">📋 Budget Wizard</button>
+    </div>
   </div>
   <div class="card">
     <h2>Planned vs. actual</h2>
     <div class="chart-wrap"><canvas id="budgetChart"></canvas></div>
+  </div>
+  ${state.budgetWizardOpen ? renderBudgetWizard() : ""}`;
+}
+function necessityPill(c) {
+  const label = c.is_necessity === true ? "Essential" : c.is_necessity === false ? "Optional" : "Tag it";
+  const style = c.is_necessity === true ? "background:var(--good-bg);color:var(--good);"
+    : c.is_necessity === false ? "background:var(--surface-2);color:var(--text-dim);"
+    : "background:var(--accent-dim);color:var(--accent);";
+  return `<button type="button" class="pill" data-toggle-necessity="${c.id}" style="cursor:pointer;border:none;${style}">${label}</button>`;
+}
+const BUDGET_ESSENTIALS = ["Rent/Mortgage", "Utilities", "Groceries", "Health Insurance", "Auto Insurance", "Phone", "Internet", "Transportation/Gas", "Debt Minimum Payments", "Childcare", "Medical/Prescriptions"];
+const BUDGET_OPTIONALS = ["Dining Out", "Entertainment", "Subscriptions", "Shopping/Clothing", "Travel", "Hobbies", "Gym/Fitness", "Gifts", "Personal Care"];
+function renderBudgetWizard() {
+  const essentialRows = BUDGET_ESSENTIALS.map((name, i) => `
+    <div class="map-row" style="grid-template-columns:1fr 110px;">
+      <label>${name}</label>
+      <input type="text" inputmode="decimal" id="wiz_ess_${i}" placeholder="0.00" />
+    </div>`).join("");
+  const optionalRows = BUDGET_OPTIONALS.map((name, i) => `
+    <div class="map-row" style="grid-template-columns:24px 1fr 110px;">
+      <input type="checkbox" id="wiz_opt_chk_${i}" />
+      <label>${name}</label>
+      <input type="text" inputmode="decimal" id="wiz_opt_${i}" placeholder="0.00" />
+    </div>`).join("");
+  return `
+  <div id="budgetWizardOverlay" style="position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:100;display:flex;align-items:center;justify-content:center;padding:20px;">
+    <div class="card" style="max-width:560px;width:100%;max-height:85vh;overflow-y:auto;">
+      <h2>Budget setup wizard <small>fill in whatever applies — leave the rest blank</small></h2>
+      <h2 style="margin-top:14px;">Essentials</h2>
+      ${essentialRows}
+      <h2 style="margin-top:18px;">Optional <small>check the ones to include</small></h2>
+      ${optionalRows}
+      <div style="display:flex;gap:8px;margin-top:18px;">
+        <button class="btn" id="wizSaveBtn">Add selected categories</button>
+        <button class="btn secondary" id="wizCancelBtn">Cancel</button>
+      </div>
+    </div>
   </div>`;
 }
 async function syncIncomeToBudget() {
@@ -429,6 +471,37 @@ function wireBudget() {
       renderTab();
     }
   });
+  document.querySelectorAll("[data-toggle-necessity]").forEach((b) => b.onclick = async () => {
+    const id = b.dataset.toggleNecessity;
+    const c = state.categories.find((x) => x.id === id);
+    if (!c) return;
+    const next = c.is_necessity === true ? false : c.is_necessity === false ? null : true;
+    if (await updateRow("budget_categories", id, { is_necessity: next })) { c.is_necessity = next; renderTab(); }
+  });
+  document.getElementById("openBudgetWizard").onclick = () => { state.budgetWizardOpen = true; renderTab(); };
+  if (state.budgetWizardOpen) {
+    document.getElementById("wizCancelBtn").onclick = () => { state.budgetWizardOpen = false; renderTab(); };
+    document.getElementById("wizSaveBtn").onclick = async () => {
+      const toInsert = [];
+      BUDGET_ESSENTIALS.forEach((name) => {
+        const val = parseFloat(document.getElementById(`wiz_ess_${BUDGET_ESSENTIALS.indexOf(name)}`).value) || 0;
+        if (val > 0) toInsert.push({ name, kind: "expense", planned_amount: val, is_necessity: true, sort_order: state.categories.length + toInsert.length });
+      });
+      BUDGET_OPTIONALS.forEach((name) => {
+        const i = BUDGET_OPTIONALS.indexOf(name);
+        const checked = document.getElementById(`wiz_opt_chk_${i}`).checked;
+        const val = parseFloat(document.getElementById(`wiz_opt_${i}`).value) || 0;
+        if (checked && val > 0) toInsert.push({ name, kind: "expense", planned_amount: val, is_necessity: false, sort_order: state.categories.length + toInsert.length });
+      });
+      if (!toInsert.length) { toast("Nothing to add — fill in at least one amount.", true); return; }
+      const { data, error } = await sb.from("budget_categories").insert(toInsert).select();
+      if (error) { toast(`Save failed: ${error.message}`, true); return; }
+      state.categories.push(...data);
+      state.budgetWizardOpen = false;
+      toast(`Added ${data.length} expense categor${data.length === 1 ? "y" : "ies"}.`);
+      renderTab();
+    };
+  }
   wireAutosave();
   const cats = state.categories.filter((c) => !c.is_archived);
   const taxCtx = buildIncomeTaxCtx();

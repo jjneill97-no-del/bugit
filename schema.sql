@@ -35,6 +35,7 @@ create table if not exists budget_categories (
   kind text not null check (kind in ('income','expense')),
   planned_amount numeric(14,2) not null default 0,
   keywords text[] not null default '{}',
+  is_necessity boolean,  -- true = essential, false = optional/discretionary, null = not categorized
   is_archived boolean not null default false,
   sort_order int not null default 0,
   created_at timestamptz not null default now()
