@@ -110,6 +110,7 @@ create table if not exists profile (
   state_withholding_pct numeric(5,2),     -- regular-paycheck effective state withholding %
   supplemental_fed_withholding_pct numeric(5,2),   -- flat federal rate applied to bonus/supplemental wages
   supplemental_state_withholding_pct numeric(5,2), -- flat state rate applied to bonus/supplemental wages
+  qualified_dividend_rate numeric(5,2),    -- for C-corp dividends: typically 0/15/20% depending on income, user-entered
   notes text,
   updated_at timestamptz not null default now()
 );

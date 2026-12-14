@@ -169,6 +169,7 @@ function render() {
     <nav class="tabs">
       ${tabBtn("dashboard", "Dashboard")}
       ${tabBtn("income", "Income")}
+      ${tabBtn("taxes", "Taxes")}
       ${tabBtn("budget", "Budget")}
       ${tabBtn("accounts", "Accounts & Allocation")}
       ${tabBtn("reconcile", "Reconcile")}
@@ -208,6 +209,7 @@ function renderTab() {
   state.charts = {};
   if (state.tab === "dashboard") { c.innerHTML = renderDashboard(); wireDashboard(); }
   else if (state.tab === "income") { c.innerHTML = renderIncomeSources(); wireIncomeSources(); }
+  else if (state.tab === "taxes") { c.innerHTML = renderTaxes(); wireTaxes(); }
   else if (state.tab === "budget") { c.innerHTML = renderBudget(); wireBudget(); }
   else if (state.tab === "accounts") { c.innerHTML = renderAccounts(); wireAccounts(); }
   else if (state.tab === "reconcile") { c.innerHTML = renderReconcile(); wireReconcile(); }
@@ -1003,6 +1005,110 @@ function incomeNetPerPayment(s, ctx) {
 function buildIncomeTaxCtx() {
   return computeIncomeTaxContext(state.incomeSources.filter((s) => !s.is_archived), state.profile || {});
 }
+// Self-employment tax (Schedule SE) on 1099/self-employment + K-1 active income — nobody
+// withholds this for you. The Social Security wage base is shared with any W2 wages
+// already earned this year (W2 wages use up the cap first); Medicare has no cap, and the
+// 0.9% additional-Medicare surtax threshold is also shared with W2 wages. Doesn't model
+// the above-the-line half-SE-tax income deduction — a small approximation, noted in the UI.
+function computeSelfEmploymentTax(rows, ctx) {
+  const seGross = rows.filter((r) => r.treatment === "self_employment" || r.treatment === "k1_active")
+    .reduce((s, r) => s + incomeAnnualAmount(r), 0);
+  const netEarnings = seGross * 0.9235;
+  const ssRoom = Math.max(0, Number(ctx.ssWageBase) - Number(ctx.ficaWagesAnnual));
+  const ssBase = Math.min(netEarnings, ssRoom);
+  const socialSecurityTax = ssBase * 0.124;
+  const medicareTax = netEarnings * 0.029;
+  const combinedMedicareWages = Number(ctx.ficaWagesAnnual) + netEarnings;
+  const surtax = 0.009 * (Math.max(0, combinedMedicareWages - ctx.medThreshold) - Math.max(0, Number(ctx.ficaWagesAnnual) - ctx.medThreshold));
+  return { seGross, netEarnings, socialSecurityTax, medicareTax, surtax, total: socialSecurityTax + medicareTax + surtax };
+}
+function renderTaxes() {
+  const rows = state.incomeSources.filter((s) => !s.is_archived);
+  const p = state.profile || {};
+  const ctx = computeIncomeTaxContext(rows, p);
+  const perYear = (s) => INCOME_FREQUENCIES[s.frequency]?.perYear ?? 1;
+
+  const fedLiability = ctx.estFederalTaxAnnual;
+  const fedWithheld = ctx.w2Rows.reduce((s, r) => s + (ctx.withholdingPct(r).fed / 100) * incomeTaxableWages(r) * perYear(r), 0);
+  const fedGap = fedWithheld - fedLiability;
+
+  const stateRatePct = Number(p.state_withholding_pct) || 0;
+  const hasStateRate = p.state_withholding_pct != null;
+  const stateLiability = ctx.ordinaryTaxableBase * stateRatePct / 100;
+  const stateWithheld = ctx.w2Rows.reduce((s, r) => s + (ctx.withholdingPct(r).state / 100) * incomeTaxableWages(r) * perYear(r), 0);
+  const stateGap = stateWithheld - stateLiability;
+
+  const se = computeSelfEmploymentTax(rows, ctx);
+
+  const divGross = rows.filter((r) => r.treatment === "c_corp_dividend").reduce((s, r) => s + incomeAnnualAmount(r), 0);
+  const hasDivRate = p.qualified_dividend_rate != null;
+  const divTax = hasDivRate ? divGross * Number(p.qualified_dividend_rate) / 100 : 0;
+
+  const totalLiability = fedLiability + stateLiability + se.total + divTax;
+  const totalWithheld = fedWithheld + stateWithheld;
+  const netResult = totalWithheld - totalLiability;
+  const setAside = Math.max(0, -netResult);
+  const quarterly = setAside / 4;
+
+  return `
+  <div class="card">
+    <h2>Taxes <small>estimates only, not a substitute for a tax professional — federal uses real 2025 IRS brackets; state and dividends use the flat % you set in Profile</small></h2>
+    <div class="grid-3">
+      <div class="stat"><div class="label">Total estimated liability (annual)</div><div class="value">${fmtMoney(totalLiability)}</div></div>
+      <div class="stat"><div class="label">Already withheld (W2 paychecks, annual)</div><div class="value">${fmtMoney(totalWithheld)}</div></div>
+      <div class="stat"><div class="label">${netResult >= 0 ? "Estimated refund" : "You should set aside"}</div><div class="value ${netResult >= 0 ? "good" : "bad"}" style="color:var(--${netResult >= 0 ? "good" : "bad"})">${fmtMoney(Math.abs(netResult))}</div></div>
+    </div>
+    ${setAside > 0 ? `<p class="muted" style="margin-top:8px;">That's on top of what's already withheld from paychecks — about <strong>${fmtMoney(quarterly)}/quarter</strong> if you pay estimated taxes (typically due mid-April, June, September, and the following January).</p>` : `<p class="muted" style="margin-top:8px;">Looks like you're on track for a refund based on current numbers — nothing extra to set aside right now.</p>`}
+  </div>
+
+  <div class="card">
+    <h2>Federal income tax</h2>
+    <div class="grid-3">
+      <div class="stat"><div class="label">Taxable income</div><div class="value">${fmtMoney(ctx.federalTaxableIncome)}</div><div class="muted">after ${fmtMoney(ctx.stdDeduction)} standard deduction</div></div>
+      <div class="stat"><div class="label">Estimated liability</div><div class="value">${fmtMoney(fedLiability)}</div><div class="muted">effective ${ctx.autoEffectiveFedPct.toFixed(1)}% &middot; marginal ${ctx.marginalFedPct.toFixed(0)}%</div></div>
+      <div class="stat"><div class="label">Withheld (W2 paychecks)</div><div class="value">${fmtMoney(fedWithheld)}</div></div>
+    </div>
+    <p class="muted" style="margin-top:8px;">${fedGap >= 0 ? "Refund" : "Owed"}: <strong style="color:var(--${fedGap >= 0 ? "good" : "bad"})">${fmtMoney(Math.abs(fedGap))}</strong></p>
+  </div>
+
+  <div class="card">
+    <h2>State income tax ${hasStateRate ? "" : "<small>set your state withholding % in Profile to estimate this</small>"}</h2>
+    ${hasStateRate ? `
+    <div class="grid-3">
+      <div class="stat"><div class="label">Taxable income (same base as federal)</div><div class="value">${fmtMoney(ctx.ordinaryTaxableBase)}</div></div>
+      <div class="stat"><div class="label">Estimated liability</div><div class="value">${fmtMoney(stateLiability)}</div><div class="muted">at your ${stateRatePct}% rate</div></div>
+      <div class="stat"><div class="label">Withheld (W2 paychecks)</div><div class="value">${fmtMoney(stateWithheld)}</div></div>
+    </div>
+    <p class="muted" style="margin-top:8px;">${stateGap >= 0 ? "Refund" : "Owed"}: <strong style="color:var(--${stateGap >= 0 ? "good" : "bad"})">${fmtMoney(Math.abs(stateGap))}</strong></p>
+    <p class="muted" style="margin-top:6px;">Rough estimate — applies your flat withholding % to total income rather than modeling your state's real brackets/deductions. If your state has no income tax, leave this at 0.</p>
+    ` : `<p class="empty-hint">No state withholding % set.</p>`}
+  </div>
+
+  <div class="card">
+    <h2>Self-employment tax <small>on 1099/self-employment + K-1 active income — not withheld by anyone</small></h2>
+    ${se.seGross > 0 ? `
+    <div class="grid-3">
+      <div class="stat"><div class="label">Net SE earnings</div><div class="value">${fmtMoney(se.netEarnings)}</div><div class="muted">92.35% of ${fmtMoney(se.seGross)} gross</div></div>
+      <div class="stat"><div class="label">Social Security (12.4%)</div><div class="value">${fmtMoney(se.socialSecurityTax)}</div><div class="muted">shares your ${fmtMoney(ctx.ssWageBase)} wage base with W2 wages</div></div>
+      <div class="stat"><div class="label">Medicare (2.9% + surtax)</div><div class="value">${fmtMoney(se.medicareTax + se.surtax)}</div></div>
+    </div>
+    <p class="muted" style="margin-top:8px;">Total SE tax: <strong style="color:var(--bad)">${fmtMoney(se.total)}</strong> — fully owed, nothing withholds this automatically.</p>
+    <p class="muted" style="margin-top:6px;">Approximation — doesn't account for the above-the-line deduction of half your SE tax against income tax.</p>
+    ` : `<p class="empty-hint">No self-employment or K-1 active income sources.</p>`}
+  </div>
+
+  <div class="card">
+    <h2>Qualified dividends <small>C-corp distributions</small></h2>
+    ${divGross > 0 ? (hasDivRate ? `
+    <div class="grid-2">
+      <div class="stat"><div class="label">C-corp dividend income</div><div class="value">${fmtMoney(divGross)}</div></div>
+      <div class="stat"><div class="label">Estimated tax</div><div class="value">${fmtMoney(divTax)}</div><div class="muted">at your ${p.qualified_dividend_rate}% rate</div></div>
+    </div>` : `<p class="empty-hint">You have ${fmtMoney(divGross)} in C-corp dividend income, but no qualified dividend rate set in Profile — set one there to include this in your set-aside estimate.</p>`) : `<p class="empty-hint">No C-corp dividend income sources.</p>`}
+  </div>`;
+}
+function wireTaxes() {
+  // Purely computed from Income Sources + Profile — nothing on this page to wire up.
+}
 function parseLocalDate(dateStr) {
   const [y, m, d] = dateStr.split("-").map(Number);
   return new Date(y, m - 1, d);
@@ -1263,6 +1369,7 @@ function renderProfile() {
         ${field("Regular paycheck state withholding %", `<input type="text" inputmode="decimal" step="0.1" id="pf_state_withholding_pct" value="${p.state_withholding_pct ?? ""}" />`)}
         ${field("Bonus/supplemental federal withholding % <span class='muted'>(leave blank to default to the standard 22% flat supplemental rate — confirm on a real bonus paystub if you can)</span>", `<input type="text" inputmode="decimal" step="0.1" id="pf_supplemental_fed_withholding_pct" value="${p.supplemental_fed_withholding_pct ?? ""}" />`)}
         ${field("Bonus/supplemental state withholding %", `<input type="text" inputmode="decimal" step="0.1" id="pf_supplemental_state_withholding_pct" value="${p.supplemental_state_withholding_pct ?? ""}" />`)}
+        ${field("Qualified dividend / long-term capital gains rate % <span class='muted'>(for C-corp dividends — typically 0/15/20% depending on income; leave blank to exclude from the Taxes page estimate)</span>", `<input type="text" inputmode="decimal" step="0.1" id="pf_qualified_dividend_rate" value="${p.qualified_dividend_rate ?? ""}" />`)}
         ${field("Notes (debts/rates, upcoming plans, anything else)", `<textarea id="pf_notes" rows="4" style="width:100%;">${esc(p.notes || "")}</textarea>`)}
       </div>
     </div>
@@ -1293,6 +1400,7 @@ async function wireProfile() {
       state_withholding_pct: val("pf_state_withholding_pct") ? parseFloat(val("pf_state_withholding_pct")) : null,
       supplemental_fed_withholding_pct: val("pf_supplemental_fed_withholding_pct") ? parseFloat(val("pf_supplemental_fed_withholding_pct")) : null,
       supplemental_state_withholding_pct: val("pf_supplemental_state_withholding_pct") ? parseFloat(val("pf_supplemental_state_withholding_pct")) : null,
+      qualified_dividend_rate: val("pf_qualified_dividend_rate") ? parseFloat(val("pf_qualified_dividend_rate")) : null,
       notes: val("pf_notes") || null,
       updated_at: new Date().toISOString(),
     };
