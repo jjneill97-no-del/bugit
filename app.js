@@ -860,7 +860,7 @@ const INCOME_TREATMENTS = {
 };
 const INCOME_PAY_TYPES = {
   regular: "Regular / recurring",
-  bonus: "Bonus / one-time",
+  bonus: "Bonus / lump-sum",
 };
 const INCOME_FREQUENCIES = {
   annual: { label: "Annual (1x/yr)", perYear: 1 },
