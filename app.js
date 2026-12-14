@@ -909,6 +909,29 @@ const FEDERAL_BRACKETS_2025 = {
 function federalBracketsFor(filingStatus) {
   return FEDERAL_BRACKETS_2025[filingStatus] || FEDERAL_BRACKETS_2025.single;
 }
+// 2025 qualified-dividend / long-term-capital-gains brackets — same confidence caveat as
+// the ordinary brackets above. Dividend income "stacks" on top of ordinary taxable income:
+// it fills whatever LTCG bracket(s) sit above your ordinary income, so the rate that
+// applies depends on your total income, not just the dividend amount alone.
+const LTCG_BRACKETS_2025 = {
+  single: [[0, 48350], [0.15, 533400], [0.20, Infinity]],
+  married_joint: [[0, 96700], [0.15, 600050], [0.20, Infinity]],
+  married_separate: [[0, 48350], [0.15, 300000], [0.20, Infinity]],
+  head_of_household: [[0, 64750], [0.15, 566700], [0.20, Infinity]],
+};
+function computeQualifiedDividendTax(ordinaryTaxableIncome, divAmount, filingStatus) {
+  if (divAmount <= 0) return { tax: 0, rate: 0 };
+  const brackets = LTCG_BRACKETS_2025[filingStatus] || LTCG_BRACKETS_2025.single;
+  const stackLower = ordinaryTaxableIncome, stackUpper = ordinaryTaxableIncome + divAmount;
+  let tax = 0, bracketLower = 0;
+  for (const [rate, upTo] of brackets) {
+    const sliceLower = Math.max(bracketLower, stackLower);
+    const sliceUpper = Math.min(upTo, stackUpper);
+    if (sliceUpper > sliceLower) tax += (sliceUpper - sliceLower) * rate;
+    bracketLower = upTo;
+  }
+  return { tax, rate: (tax / divAmount) * 100 };
+}
 function computeFederalTax(taxableIncome, filingStatus) {
   const brackets = federalBracketsFor(filingStatus);
   let tax = 0, lower = 0;
@@ -1032,6 +1055,14 @@ function renderTaxes() {
   const fedWithheld = ctx.w2Rows.reduce((s, r) => s + (ctx.withholdingPct(r).fed / 100) * incomeTaxableWages(r) * perYear(r), 0);
   const fedGap = fedWithheld - fedLiability;
 
+  // How much of the federal gap is specifically bonus income under/over-withheld at the
+  // flat supplemental rate vs. your actual marginal rate?
+  const bonusRows = ctx.w2Rows.filter((r) => r.pay_type === "bonus");
+  const bonusTaxableAnnual = bonusRows.reduce((s, r) => s + incomeTaxableWages(r) * perYear(r), 0);
+  const bonusWithheld = bonusRows.reduce((s, r) => s + (ctx.withholdingPct(r).fed / 100) * incomeTaxableWages(r) * perYear(r), 0);
+  const bonusAtMarginal = bonusTaxableAnnual * ctx.marginalFedPct / 100;
+  const bonusGap = bonusWithheld - bonusAtMarginal;
+
   const stateRatePct = Number(p.state_withholding_pct) || 0;
   const hasStateRate = p.state_withholding_pct != null;
   const stateLiability = ctx.ordinaryTaxableBase * stateRatePct / 100;
@@ -1041,8 +1072,10 @@ function renderTaxes() {
   const se = computeSelfEmploymentTax(rows, ctx);
 
   const divGross = rows.filter((r) => r.treatment === "c_corp_dividend").reduce((s, r) => s + incomeAnnualAmount(r), 0);
-  const hasDivRate = p.qualified_dividend_rate != null;
-  const divTax = hasDivRate ? divGross * Number(p.qualified_dividend_rate) / 100 : 0;
+  const usingAutoDiv = p.qualified_dividend_rate == null;
+  const autoDiv = computeQualifiedDividendTax(ctx.federalTaxableIncome, divGross, p.filing_status);
+  const divRatePct = usingAutoDiv ? autoDiv.rate : Number(p.qualified_dividend_rate);
+  const divTax = usingAutoDiv ? autoDiv.tax : divGross * Number(p.qualified_dividend_rate) / 100;
 
   const totalLiability = fedLiability + stateLiability + se.total + divTax;
   const totalWithheld = fedWithheld + stateWithheld;
@@ -1069,6 +1102,7 @@ function renderTaxes() {
       <div class="stat"><div class="label">Withheld (W2 paychecks)</div><div class="value">${fmtMoney(fedWithheld)}</div></div>
     </div>
     <p class="muted" style="margin-top:8px;">${fedGap >= 0 ? "Refund" : "Owed"}: <strong style="color:var(--${fedGap >= 0 ? "good" : "bad"})">${fmtMoney(Math.abs(fedGap))}</strong></p>
+    ${bonusRows.length ? `<p class="muted" style="margin-top:6px;">Of that, your bonus/supplemental income is withheld at a flat ${bonusRows[0] ? ctx.withholdingPct(bonusRows[0]).fed.toFixed(0) : 22}% vs. your ${ctx.marginalFedPct.toFixed(0)}% marginal rate — that alone is ${bonusGap >= 0 ? `withholding ${fmtMoney(bonusGap)} more than needed` : `under-withholding by about ${fmtMoney(-bonusGap)}`} on its own.</p>` : ""}
   </div>
 
   <div class="card">
@@ -1098,12 +1132,14 @@ function renderTaxes() {
   </div>
 
   <div class="card">
-    <h2>Qualified dividends <small>C-corp distributions</small></h2>
-    ${divGross > 0 ? (hasDivRate ? `
+    <h2>Qualified dividends <small>C-corp distributions — rate auto-calculated from your 2025 LTCG bracket unless you set your own in Profile</small></h2>
+    ${divGross > 0 ? `
     <div class="grid-2">
       <div class="stat"><div class="label">C-corp dividend income</div><div class="value">${fmtMoney(divGross)}</div></div>
-      <div class="stat"><div class="label">Estimated tax</div><div class="value">${fmtMoney(divTax)}</div><div class="muted">at your ${p.qualified_dividend_rate}% rate</div></div>
-    </div>` : `<p class="empty-hint">You have ${fmtMoney(divGross)} in C-corp dividend income, but no qualified dividend rate set in Profile — set one there to include this in your set-aside estimate.</p>`) : `<p class="empty-hint">No C-corp dividend income sources.</p>`}
+      <div class="stat"><div class="label">Estimated tax${usingAutoDiv ? " (auto)" : " (your override)"}</div><div class="value">${fmtMoney(divTax)}</div><div class="muted">at ${divRatePct.toFixed(1)}%, stacked on top of ${fmtMoney(ctx.federalTaxableIncome)} ordinary taxable income</div></div>
+    </div>
+    <p class="muted" style="margin-top:8px;">2025 brackets: 0% up to $48,350 (single) / $96,700 (MFJ) taxable income, 15% up to $533,400 / $600,050, 20% above — approximate, verify at irs.gov.</p>
+    ` : `<p class="empty-hint">No C-corp dividend income sources.</p>`}
   </div>`;
 }
 function wireTaxes() {
