@@ -184,7 +184,25 @@ function render() {
 function tabBtn(id, label) {
   return `<button data-tab="${id}" class="${state.tab === id ? "active" : ""}">${label}</button>`;
 }
+// Any autosave (one field committing) triggers a full re-render so computed totals
+// stay current. Before that re-render destroys the DOM, pull whatever is currently
+// sitting in every other editable field into state first, so a field the user hasn't
+// blurred yet (and so hasn't saved) doesn't get wiped out by an unrelated save elsewhere.
+function harvestPendingEdits() {
+  const tables = { budget_categories: state.categories, accounts: state.accounts, goals: state.goals, income_sources: state.incomeSources };
+  document.querySelectorAll("input.cell[data-table], select.cell[data-table], textarea.cell[data-table]").forEach((input) => {
+    const { table, id, field, cast } = input.dataset;
+    const list = tables[table];
+    const row = list && list.find((r) => r.id === id);
+    if (!row) return;
+    let value = input.type === "checkbox" ? input.checked : input.value;
+    if (cast === "number") value = parseFloat(value) || 0;
+    if (cast === "array") value = String(value).split(",").map((s) => s.trim()).filter(Boolean);
+    row[field] = value;
+  });
+}
 function renderTab() {
+  harvestPendingEdits();
   const c = document.getElementById("tabContent");
   Object.values(state.charts).forEach((ch) => ch && ch.destroy());
   state.charts = {};
