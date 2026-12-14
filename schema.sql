@@ -18,6 +18,7 @@ create table if not exists accounts (
   allocation_pct numeric(5,2) not null default 0,       -- % share of leftover cash, split among accounts with pct > 0
   allocation_fixed numeric(14,2),                        -- optional: fill this $ amount first, before pct split
   allocation_priority int not null default 0,            -- lower runs first when filling fixed amounts
+  is_primary boolean not null default false,             -- the one account projections assume expenses are paid from
   is_archived boolean not null default false,
   sort_order int not null default 0,
   created_at timestamptz not null default now()
@@ -142,6 +143,7 @@ create table if not exists income_sources (
   deduction_401k numeric(14,2) not null default 0,   -- pre-tax, per payment — never hits the bank account
   deduction_hsa numeric(14,2) not null default 0,    -- pre-tax, per payment — never hits the bank account
   deduction_other numeric(14,2) not null default 0,  -- other pre-tax (health/dental/vision insurance, etc.)
+  deposit_account_id uuid references accounts(id) on delete set null,  -- which account this income lands in, for balance projections
   is_archived boolean not null default false,
   sort_order int not null default 0,
   created_at timestamptz not null default now()

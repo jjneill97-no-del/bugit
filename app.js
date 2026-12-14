@@ -174,6 +174,7 @@ function render() {
       ${tabBtn("accounts", "Accounts & Allocation")}
       ${tabBtn("reconcile", "Reconcile")}
       ${tabBtn("goals", "Goals")}
+      ${tabBtn("projections", "Projections")}
       ${tabBtn("profile", "Profile")}
     </nav>
     <div id="tabContent"></div>
@@ -214,6 +215,7 @@ function renderTab() {
   else if (state.tab === "accounts") { c.innerHTML = renderAccounts(); wireAccounts(); }
   else if (state.tab === "reconcile") { c.innerHTML = renderReconcile(); wireReconcile(); }
   else if (state.tab === "goals") { c.innerHTML = renderGoals(); wireGoals(); }
+  else if (state.tab === "projections") { c.innerHTML = renderProjections(); wireProjections(); }
   else if (state.tab === "profile") { c.innerHTML = renderProfile(); wireProfile(); }
 }
 
@@ -474,6 +476,7 @@ function wireAutosave() {
       let value = input.type === "checkbox" ? input.checked : input.value;
       if (cast === "number") value = parseFloat(value) || 0;
       if (cast === "array") value = String(value).split(",").map((s) => s.trim()).filter(Boolean);
+      if (cast === "nullable") value = value || null;
       const ok = await updateRow(table, id, { [field]: value });
       if (ok) {
         const list = { budget_categories: state.categories, accounts: state.accounts, goals: state.goals, income_sources: state.incomeSources }[table];
@@ -510,6 +513,9 @@ function renderAccounts() {
     <td class="num"><span style="white-space:nowrap;display:inline-flex;align-items:center;gap:3px;"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_pct" data-cast="number" type="text" inputmode="decimal" step="0.1" value="${a.allocation_pct}" style="width:60px" />%</span></td>
     <td class="num"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_fixed" data-cast="number" type="text" inputmode="decimal" step="0.01" placeholder="—" value="${a.allocation_fixed ?? ""}" /></td>
     <td class="num"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_priority" data-cast="number" type="text" inputmode="decimal" step="1" value="${a.allocation_priority}" style="width:50px" /></td>
+    <td style="text-align:center;">${a.is_primary
+      ? `<span title="Projections assume expenses are paid from this account">★ Primary</span>`
+      : `<button type="button" class="btn secondary" data-set-primary="${a.id}">Set primary</button>`}</td>
     <td class="row-actions"><button class="icon-btn" data-archive-acc="${a.id}" title="Archive">&#128465;</button></td>
   </tr>`).join("");
 
@@ -523,9 +529,9 @@ function renderAccounts() {
 
   return `
   <div class="card">
-    <h2>Accounts <small>allocation % splits new cash across accounts; fixed $ fills first, in priority order (lowest first)</small></h2>
-    <table><thead><tr><th>Name</th><th>Type</th><th>Institution</th><th class="num">Balance</th><th class="num">Alloc %</th><th class="num">Fixed $ first</th><th class="num">Priority</th><th></th></tr></thead>
-    <tbody>${rows || `<tr><td colspan="8" class="empty-hint">No accounts yet.</td></tr>`}</tbody></table>
+    <h2>Accounts <small>allocation % splits new cash across accounts; fixed $ fills first, in priority order (lowest first); mark one "Primary" — the Projections tab assumes budgeted expenses are paid from it</small></h2>
+    <table><thead><tr><th>Name</th><th>Type</th><th>Institution</th><th class="num">Balance</th><th class="num">Alloc %</th><th class="num">Fixed $ first</th><th class="num">Priority</th><th>Primary</th><th></th></tr></thead>
+    <tbody>${rows || `<tr><td colspan="9" class="empty-hint">No accounts yet.</td></tr>`}</tbody></table>
     <button class="btn secondary" id="addAccount" style="margin-top:8px;">+ Add account</button>
   </div>
   <div class="card">
@@ -578,6 +584,16 @@ function wireAccounts() {
       const a = state.accounts.find((x) => x.id === id); if (a) a.is_archived = true;
       renderTab();
     }
+  });
+  document.querySelectorAll("[data-set-primary]").forEach((b) => b.onclick = async () => {
+    const id = b.dataset.setPrimary;
+    for (const a of state.accounts) {
+      if (a.is_primary && a.id !== id) { await updateRow("accounts", a.id, { is_primary: false }); a.is_primary = false; }
+    }
+    if (await updateRow("accounts", id, { is_primary: true })) {
+      const a = state.accounts.find((x) => x.id === id); if (a) a.is_primary = true;
+    }
+    renderTab();
   });
   wireAutosave();
   document.getElementById("previewAllocBtn").onclick = () => {
@@ -814,7 +830,7 @@ function goalCard(g) {
       </div>
       <div>
         <label class="muted">Linked account</label>
-        <select class="cell" data-table="goals" data-id="${g.id}" data-field="linked_account_id">
+        <select class="cell" data-table="goals" data-id="${g.id}" data-field="linked_account_id" data-cast="nullable">
           <option value="">(none — track manually)</option>
           ${state.accounts.filter((a) => !a.is_archived).map((a) => `<option value="${a.id}" ${a.id === g.linked_account_id ? "selected" : ""}>${esc(a.name)}</option>`).join("")}
         </select>
@@ -1153,6 +1169,94 @@ function renderTaxes() {
 function wireTaxes() {
   // Purely computed from Income Sources + Profile — nothing on this page to wire up.
 }
+
+// ───────────────────────────── projections tab ─────────────────────────────
+
+function computeNetWorthFrom(balances, accounts) {
+  return accounts.reduce((s, a) => s + (a.type === "debt" ? -balances[a.id] : balances[a.id]), 0);
+}
+// Projects every account's balance forward `numMonths`, assuming: linked income sources
+// deposit their net (post-tax/deduction) amount into their account on schedule; the
+// primary account pays all budgeted expense categories each month; whatever's left over
+// in the primary account that month auto-runs through the accounts' allocation rules,
+// same as clicking "Allocate" by hand. Current allocation %/fixed rules are assumed to
+// stay constant — no investment growth/returns are modeled, only contributions.
+function projectAccountBalances(numMonths) {
+  const accounts = state.accounts.filter((a) => !a.is_archived);
+  const incomeSources = state.incomeSources.filter((s) => !s.is_archived);
+  const expenseCats = state.categories.filter((c) => !c.is_archived && c.kind === "expense");
+  const ctx = buildIncomeTaxCtx();
+  const primary = accounts.find((a) => a.is_primary) || null;
+  const totalExpensesMonthly = expenseCats.reduce((s, c) => s + (Number(c.planned_amount) || 0), 0);
+
+  const balances = {};
+  accounts.forEach((a) => { balances[a.id] = Number(a.balance) || 0; });
+  const startMonth = currentMonth();
+  const timeline = [{ ym: startMonth, label: monthLabel(startMonth), balances: { ...balances }, netWorth: computeNetWorthFrom(balances, accounts) }];
+
+  let ym = startMonth;
+  for (let m = 1; m <= numMonths; m++) {
+    ym = shiftMonth(ym, 1);
+    for (const src of incomeSources) {
+      if (!src.deposit_account_id || !(src.deposit_account_id in balances)) continue;
+      balances[src.deposit_account_id] += plannedIncomeForMonth(src, ym, ctx).amount;
+    }
+    if (primary) {
+      balances[primary.id] -= totalExpensesMonthly;
+      const incomeToPrimary = incomeSources.filter((s) => s.deposit_account_id === primary.id)
+        .reduce((s, src) => s + plannedIncomeForMonth(src, ym, ctx).amount, 0);
+      const leftover = Math.max(0, incomeToPrimary - totalExpensesMonthly);
+      if (leftover > 0) {
+        const { breakdown } = computeAllocation(leftover);
+        let totalAllocated = 0;
+        for (const [accId, amt] of Object.entries(breakdown)) {
+          if (accId in balances) { balances[accId] += amt; totalAllocated += amt; }
+        }
+        balances[primary.id] -= totalAllocated;
+      }
+    }
+    timeline.push({ ym, label: monthLabel(ym), balances: { ...balances }, netWorth: computeNetWorthFrom(balances, accounts) });
+  }
+  return { timeline, accounts, primary };
+}
+function renderProjections() {
+  const unlinkedCount = state.incomeSources.filter((s) => !s.is_archived && !s.deposit_account_id).length;
+  const { timeline, accounts, primary } = projectAccountBalances(12);
+  const rows = timeline.map((t) => `<tr>
+    <td>${t.label}</td>
+    ${accounts.map((a) => `<td class="num">${fmtMoney(t.balances[a.id])}</td>`).join("")}
+    <td class="num"><strong>${fmtMoney(t.netWorth)}</strong></td>
+  </tr>`).join("");
+  return `
+  <div class="card">
+    <h2>12-month projection <small>assumes current income sources, budgeted expenses, and allocation rules stay constant — no investment growth/returns modeled, contributions only</small></h2>
+    ${!primary ? `<p class="empty-hint">No account is marked "Primary" in Accounts &amp; Allocation — expenses won't be deducted and leftover cash won't auto-allocate until you set one.</p>` : ""}
+    ${unlinkedCount > 0 ? `<p class="empty-hint">${unlinkedCount} income source(s) have no "Deposit to" account set in the Income tab — they won't show up in any account's growth here.</p>` : ""}
+    <div class="chart-wrap" style="height:280px;"><canvas id="projectionChart"></canvas></div>
+  </div>
+  <div class="card">
+    <h2>Projected balances by month</h2>
+    <div style="overflow-x:auto;">
+    <table><thead><tr><th>Month</th>${accounts.map((a) => `<th class="num">${esc(a.name)}</th>`).join("")}<th class="num">Net worth</th></tr></thead>
+    <tbody>${rows}</tbody></table>
+    </div>
+  </div>`;
+}
+function wireProjections() {
+  const { timeline, accounts } = projectAccountBalances(12);
+  const ctx = document.getElementById("projectionChart");
+  state.charts.projection = new Chart(ctx, {
+    type: "line",
+    data: {
+      labels: timeline.map((t) => t.label),
+      datasets: [
+        ...accounts.map((a, i) => ({ label: a.name, data: timeline.map((t) => t.balances[a.id]), borderColor: palette(accounts.length)[i], backgroundColor: "transparent", tension: 0.2 })),
+        { label: "Net worth", data: timeline.map((t) => t.netWorth), borderColor: fgColor(), backgroundColor: "transparent", borderWidth: 2, tension: 0.2 },
+      ],
+    },
+    options: { scales: { x: { ticks: { color: fgColor() } }, y: { ticks: { color: fgColor() } } }, plugins: { legend: { labels: { color: fgColor() } } } },
+  });
+}
 function parseLocalDate(dateStr) {
   const [y, m, d] = dateStr.split("-").map(Number);
   return new Date(y, m - 1, d);
@@ -1241,7 +1345,7 @@ function renderIncomeSources() {
     const detailRow = expanded ? `<tr class="income-detail">
       <td></td>
       <td></td>
-      <td colspan="7">
+      <td colspan="8">
         <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end;padding:6px 0;">
           <div><label class="muted" style="display:block;">401k (this paycheck)</label>
             <div style="display:flex;gap:4px;align-items:center;">
@@ -1272,6 +1376,10 @@ function renderIncomeSources() {
     <td><input class="cell" data-table="income_sources" data-id="${s.id}" data-field="next_payment_date" type="date" value="${s.next_payment_date || ""}" style="min-width:140px;" /></td>
     <td><select class="cell" data-table="income_sources" data-id="${s.id}" data-field="pay_type">${Object.entries(INCOME_PAY_TYPES).map(([v, l]) => `<option value="${v}" ${v === s.pay_type ? "selected" : ""}>${l}</option>`).join("")}</select></td>
     <td><select class="cell" data-table="income_sources" data-id="${s.id}" data-field="treatment">${Object.entries(INCOME_TREATMENTS).map(([v, m]) => `<option value="${v}" ${v === s.treatment ? "selected" : ""}>${m.label}</option>`).join("")}</select></td>
+    <td><select class="cell" data-table="income_sources" data-id="${s.id}" data-field="deposit_account_id" data-cast="nullable">
+      <option value="">—</option>
+      ${state.accounts.filter((a) => !a.is_archived).map((a) => `<option value="${a.id}" ${a.id === s.deposit_account_id ? "selected" : ""}>${esc(a.name)}</option>`).join("")}
+    </select></td>
     <td class="num muted">${fmtMoney(incomePerPaymentAmount(s))}</td>
     <td class="row-actions">
       <button class="icon-btn" data-toggle-deductions="${s.id}" title="401k / HSA / other deductions">${expanded ? "▾" : "▸"}</button>
@@ -1283,8 +1391,8 @@ function renderIncomeSources() {
   <div class="card">
     <h2>Income sources <small>amount is GROSS annual total — per-payment is calculated from frequency; drag &#8942;&#8942; to set priority (earlier = first claim on 401k/HSA limits via Max); click ▸ to log 401k/HSA/other deductions per paycheck</small></h2>
     <div style="overflow-x:auto;">
-    <table style="min-width:1020px;"><thead><tr><th style="width:28px;" title="Drag to reorder priority">Pri.</th><th style="min-width:180px;">Source</th><th class="num" style="min-width:100px;">Annual amount</th><th style="min-width:140px;">Frequency</th><th style="min-width:140px;">Next payment</th><th style="min-width:150px;">Pay type</th><th style="min-width:160px;">Tax treatment</th><th class="num" style="min-width:90px;">≈ Per payment</th><th></th></tr></thead>
-    <tbody>${tr || `<tr><td colspan="9" class="empty-hint">No income sources yet.</td></tr>`}</tbody></table>
+    <table style="min-width:1160px;"><thead><tr><th style="width:28px;" title="Drag to reorder priority">Pri.</th><th style="min-width:180px;">Source</th><th class="num" style="min-width:100px;">Annual amount</th><th style="min-width:140px;">Frequency</th><th style="min-width:140px;">Next payment</th><th style="min-width:150px;">Pay type</th><th style="min-width:160px;">Tax treatment</th><th style="min-width:150px;">Deposit to</th><th class="num" style="min-width:90px;">≈ Per payment</th><th></th></tr></thead>
+    <tbody>${tr || `<tr><td colspan="10" class="empty-hint">No income sources yet.</td></tr>`}</tbody></table>
     </div>
     <button class="btn secondary" id="addIncomeSource" style="margin-top:8px;">+ Add income source</button>
     <div class="grid-3" style="margin-top:14px;">
