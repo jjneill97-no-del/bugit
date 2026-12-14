@@ -1071,6 +1071,13 @@ function renderTaxes() {
 
   const se = computeSelfEmploymentTax(rows, ctx);
 
+  // K-1 passive, interest, rental, and "other" treatments already flow into the Federal
+  // ordinary-income total above (taxed at your effective rate) — broken out here purely
+  // for visibility, not as something additional to add on top.
+  const otherOrdinaryRows = rows.filter((r) => ["k1_passive", "interest", "rental", "other"].includes(r.treatment));
+  const otherOrdinaryGross = otherOrdinaryRows.reduce((s, r) => s + incomeAnnualAmount(r), 0);
+  const otherOrdinaryEstTax = otherOrdinaryGross * ctx.autoEffectiveFedPct / 100;
+
   const divGross = rows.filter((r) => r.treatment === "c_corp_dividend").reduce((s, r) => s + incomeAnnualAmount(r), 0);
   const usingAutoDiv = p.qualified_dividend_rate == null;
   const autoDiv = computeQualifiedDividendTax(ctx.federalTaxableIncome, divGross, p.filing_status);
@@ -1103,6 +1110,7 @@ function renderTaxes() {
     </div>
     <p class="muted" style="margin-top:8px;">${fedGap >= 0 ? "Refund" : "Owed"}: <strong style="color:var(--${fedGap >= 0 ? "good" : "bad"})">${fmtMoney(Math.abs(fedGap))}</strong></p>
     ${bonusRows.length ? `<p class="muted" style="margin-top:6px;">Of that, your bonus/supplemental income is withheld at a flat ${bonusRows[0] ? ctx.withholdingPct(bonusRows[0]).fed.toFixed(0) : 22}% vs. your ${ctx.marginalFedPct.toFixed(0)}% marginal rate — that alone is ${bonusGap >= 0 ? `withholding ${fmtMoney(bonusGap)} more than needed` : `under-withholding by about ${fmtMoney(-bonusGap)}`} on its own.</p>` : ""}
+    ${otherOrdinaryGross > 0 ? `<p class="muted" style="margin-top:6px;">Of that liability, ${fmtMoney(otherOrdinaryEstTax)} is attributable to your ${fmtMoney(otherOrdinaryGross)} in K-1 passive / interest / rental / other income (${otherOrdinaryRows.map((r) => r.name).join(", ")}), taxed at your ${ctx.autoEffectiveFedPct.toFixed(1)}% effective rate — already included above, not additional.</p>` : ""}
   </div>
 
   <div class="card">
