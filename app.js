@@ -11,6 +11,8 @@ const state = {
   goals: [],
   profile: null,
   incomeSources: [],
+  subscriptions: [],
+  assets: [],
   expandedIncome: new Set(),
   budgetWizardOpen: false,
   tab: "dashboard",
@@ -104,7 +106,7 @@ function guessCategory(desc) {
 // ───────────────────────────── data access ─────────────────────────────
 
 async function loadAll() {
-  const [acc, cat, txn, alloc, goal, prof, inc] = await Promise.all([
+  const [acc, cat, txn, alloc, goal, prof, inc, subs, assets] = await Promise.all([
     sb.from("accounts").select("*").order("sort_order"),
     sb.from("budget_categories").select("*").order("sort_order"),
     sb.from("transactions").select("*").order("txn_date", { ascending: false }),
@@ -112,8 +114,10 @@ async function loadAll() {
     sb.from("goals").select("*").order("created_at"),
     sb.from("profile").select("*").maybeSingle(),
     sb.from("income_sources").select("*").order("sort_order"),
+    sb.from("subscriptions").select("*").order("sort_order"),
+    sb.from("assets").select("*").order("sort_order"),
   ]);
-  for (const [name, r] of [["accounts", acc], ["categories", cat], ["transactions", txn], ["allocations", alloc], ["goals", goal], ["profile", prof], ["income sources", inc]]) {
+  for (const [name, r] of [["accounts", acc], ["categories", cat], ["transactions", txn], ["allocations", alloc], ["goals", goal], ["profile", prof], ["income sources", inc], ["subscriptions", subs], ["assets", assets]]) {
     if (r.error) { toast(`Load failed (${name}): ${r.error.message}`, true); }
   }
   state.accounts = acc.data || [];
@@ -123,6 +127,8 @@ async function loadAll() {
   state.allocations = alloc.data || [];
   state.goals = goal.data || [];
   state.profile = prof.data || null;
+  state.subscriptions = subs.data || [];
+  state.assets = assets.data || [];
 }
 
 async function insertRow(table, row) {
@@ -172,7 +178,9 @@ function render() {
       ${tabBtn("income", "Income")}
       ${tabBtn("taxes", "Taxes")}
       ${tabBtn("budget", "Budget")}
+      ${tabBtn("subscriptions", "Subscriptions")}
       ${tabBtn("accounts", "Accounts & Allocation")}
+      ${tabBtn("assets", "Assets")}
       ${tabBtn("reconcile", "Reconcile")}
       ${tabBtn("goals", "Goals")}
       ${tabBtn("projections", "Projections")}
@@ -192,7 +200,7 @@ function tabBtn(id, label) {
 // sitting in every other editable field into state first, so a field the user hasn't
 // blurred yet (and so hasn't saved) doesn't get wiped out by an unrelated save elsewhere.
 function harvestPendingEdits() {
-  const tables = { budget_categories: state.categories, accounts: state.accounts, goals: state.goals, income_sources: state.incomeSources };
+  const tables = { budget_categories: state.categories, accounts: state.accounts, goals: state.goals, income_sources: state.incomeSources, subscriptions: state.subscriptions, assets: state.assets };
   document.querySelectorAll("input.cell[data-table], select.cell[data-table], textarea.cell[data-table]").forEach((input) => {
     const { table, id, field, cast } = input.dataset;
     const list = tables[table];
@@ -215,6 +223,8 @@ function renderTab() {
   else if (state.tab === "budget") { c.innerHTML = renderBudget(); wireBudget(); }
   else if (state.tab === "accounts") { c.innerHTML = renderAccounts(); wireAccounts(); }
   else if (state.tab === "reconcile") { c.innerHTML = renderReconcile(); wireReconcile(); }
+  else if (state.tab === "subscriptions") { c.innerHTML = renderSubscriptions(); wireSubscriptions(); }
+  else if (state.tab === "assets") { c.innerHTML = renderAssets(); wireAssets(); }
   else if (state.tab === "goals") { c.innerHTML = renderGoals(); wireGoals(); }
   else if (state.tab === "projections") { c.innerHTML = renderProjections(); wireProjections(); }
   else if (state.tab === "profile") { c.innerHTML = renderProfile(); wireProfile(); }
@@ -261,7 +271,9 @@ function wireMonthPicker(id) {
 // ───────────────────────────── dashboard ─────────────────────────────
 
 function netWorth() {
-  return state.accounts.filter((a) => !a.is_archived).reduce((sum, a) => sum + (a.type === "debt" ? -a.balance : a.balance), 0);
+  const accountsTotal = state.accounts.filter((a) => !a.is_archived).reduce((sum, a) => sum + (a.type === "debt" ? -a.balance : a.balance), 0);
+  const assetsTotal = state.assets.filter((a) => !a.is_archived).reduce((sum, a) => sum + Number(a.current_value || 0), 0);
+  return accountsTotal + assetsTotal;
 }
 function monthActuals(ym) {
   const txns = state.transactions.filter((t) => t.month === ym);
@@ -286,7 +298,8 @@ function renderDashboard() {
   const goals = state.goals.filter((g) => !g.is_archived);
   return `
   <div class="grid-3">
-    <div class="card"><div class="stat"><div class="label">Net worth</div><div class="value">${fmtMoney(nw)}</div></div></div>
+    <div class="card"><div class="stat"><div class="label">Net worth</div><div class="value">${fmtMoney(nw)}</div>
+      <div class="muted">Accounts + tracked assets</div></div></div>
     <div class="card"><div class="stat"><div class="label">${monthLabel(ym)} actual net</div>
       <div class="value ${actual.net >= 0 ? "good" : "bad"}">${fmtMoney(actual.net)}</div>
       <div class="muted">Income ${fmtMoney(actual.income)} &middot; Spent ${fmtMoney(actual.expense)}</div></div></div>
@@ -552,7 +565,7 @@ function wireAutosave() {
       if (cast === "nullable") value = value || null;
       const ok = await updateRow(table, id, { [field]: value });
       if (ok) {
-        const list = { budget_categories: state.categories, accounts: state.accounts, goals: state.goals, income_sources: state.incomeSources }[table];
+        const list = { budget_categories: state.categories, accounts: state.accounts, goals: state.goals, income_sources: state.incomeSources, subscriptions: state.subscriptions, assets: state.assets }[table];
         const row = list && list.find((r) => r.id === id);
         if (row) row[field] = value;
         toast("Saved");
@@ -1635,6 +1648,252 @@ async function wireProfile() {
     toast("Profile saved.");
     renderTab();
   };
+}
+
+// ───────────────────────────── subscriptions tab ─────────────────────────────
+
+const SUB_FREQUENCIES = {
+  weekly: { label: "Weekly", perYear: 52 },
+  biweekly: { label: "Biweekly", perYear: 26 },
+  monthly: { label: "Monthly", perYear: 12 },
+  quarterly: { label: "Quarterly", perYear: 4 },
+  semiannual: { label: "Semi-annual", perYear: 2 },
+  annual: { label: "Annual", perYear: 1 },
+};
+function subMonthlyEquiv(s) {
+  return (Number(s.amount) * (SUB_FREQUENCIES[s.frequency]?.perYear ?? 12)) / 12;
+}
+function subAnnualEquiv(s) {
+  return Number(s.amount) * (SUB_FREQUENCIES[s.frequency]?.perYear ?? 12);
+}
+// A subscription-detection pass over imported transactions: group by a normalized
+// vendor key, keep groups with 3+ hits, a consistent charge amount, and a gap between
+// charges that lines up with one of the frequencies above. Essentials (rent, groceries,
+// gas, tax, debt payoff, income, etc.) are excluded by category name/kind so the list
+// stays to actual recurring services, not everyday spending.
+const SUBSCRIPTION_EXCLUDE_CATEGORY_NAMES = new Set([
+  "rent", "utilities & phone", "credit card payment", "gas & transportation", "groceries",
+  "estimated tax payments", "investment contributions", "auto loan payoff", "fees & other",
+]);
+function normalizeVendor(desc) {
+  return (desc || "").toLowerCase().replace(/\d+/g, " ").replace(/[^a-z\s]/g, " ").replace(/\s+/g, " ").trim().split(" ").slice(0, 3).join(" ");
+}
+function mostCommonValue(arr) {
+  const counts = {};
+  for (const v of arr) { if (v == null) continue; counts[v] = (counts[v] || 0) + 1; }
+  let best = null, bestN = 0;
+  for (const [k, n] of Object.entries(counts)) if (n > bestN) { best = k; bestN = n; }
+  return best;
+}
+function detectSubscriptionCandidates() {
+  const existingKeys = new Set(state.subscriptions.filter((s) => !s.is_archived).map((s) => normalizeVendor(s.name)));
+  const groups = {};
+  for (const t of state.transactions) {
+    if (Number(t.amount) >= 0) continue;
+    const cat = state.categories.find((c) => c.id === t.category_id);
+    if (cat && (cat.kind === "income" || SUBSCRIPTION_EXCLUDE_CATEGORY_NAMES.has(cat.name.toLowerCase()))) continue;
+    const key = normalizeVendor(t.description);
+    if (!key) continue;
+    (groups[key] ??= []).push(t);
+  }
+  const candidates = [];
+  for (const [key, txns] of Object.entries(groups)) {
+    if (txns.length < 3 || existingKeys.has(key)) continue;
+    const amounts = txns.map((t) => Math.abs(Number(t.amount)));
+    const avg = amounts.reduce((a, b) => a + b, 0) / amounts.length;
+    const maxDev = Math.max(...amounts.map((a) => Math.abs(a - avg)));
+    if (maxDev > Math.max(2, avg * 0.08)) continue;
+    const dates = txns.map((t) => t.txn_date).sort();
+    const gaps = [];
+    for (let i = 1; i < dates.length; i++) gaps.push((new Date(dates[i]) - new Date(dates[i - 1])) / 86400000);
+    const avgGap = gaps.reduce((a, b) => a + b, 0) / gaps.length;
+    let frequency = null;
+    if (avgGap >= 5 && avgGap <= 10) frequency = "weekly";
+    else if (avgGap >= 11 && avgGap <= 18) frequency = "biweekly";
+    else if (avgGap >= 25 && avgGap <= 35) frequency = "monthly";
+    else if (avgGap >= 80 && avgGap <= 100) frequency = "quarterly";
+    else if (avgGap >= 170 && avgGap <= 200) frequency = "semiannual";
+    if (!frequency) continue;
+    candidates.push({
+      key,
+      name: key.replace(/\b\w/g, (c) => c.toUpperCase()),
+      amount: Math.round(avg * 100) / 100,
+      frequency,
+      count: txns.length,
+      lastDate: dates[dates.length - 1],
+      category_id: mostCommonValue(txns.map((t) => t.category_id)) || null,
+      account_id: mostCommonValue(txns.map((t) => t.account_id)) || null,
+    });
+  }
+  candidates.sort((a, b) => b.count - a.count);
+  return candidates;
+}
+function renderSubscriptions() {
+  const subs = state.subscriptions.filter((s) => !s.is_archived);
+  const active = subs.filter((s) => s.status === "active");
+  const totalMonthly = active.reduce((sum, s) => sum + subMonthlyEquiv(s), 0);
+  const totalAnnual = active.reduce((sum, s) => sum + subAnnualEquiv(s), 0);
+  const rows = subs.map((s) => {
+    const cat = state.categories.find((c) => c.id === s.category_id);
+    const acc = state.accounts.find((a) => a.id === s.account_id);
+    return `<tr>
+      <td><input class="cell" data-table="subscriptions" data-id="${s.id}" data-field="name" value="${esc(s.name)}" /></td>
+      <td class="num"><input class="cell num-input" data-table="subscriptions" data-id="${s.id}" data-field="amount" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${s.amount}" /></td>
+      <td><select class="cell" data-table="subscriptions" data-id="${s.id}" data-field="frequency">
+        ${Object.entries(SUB_FREQUENCIES).map(([k, v]) => `<option value="${k}" ${s.frequency === k ? "selected" : ""}>${v.label}</option>`).join("")}
+      </select></td>
+      <td class="num">${fmtMoney(subMonthlyEquiv(s))}</td>
+      <td><input class="cell" data-table="subscriptions" data-id="${s.id}" data-field="next_renewal_date" type="date" value="${s.next_renewal_date || ""}" /></td>
+      <td><select class="cell" data-table="subscriptions" data-id="${s.id}" data-field="account_id" data-cast="nullable">
+        <option value="">(unset)</option>
+        ${state.accounts.filter((a) => !a.is_archived).map((a) => `<option value="${a.id}" ${a.id === s.account_id ? "selected" : ""}>${esc(a.name)}</option>`).join("")}
+      </select></td>
+      <td><select class="cell" data-table="subscriptions" data-id="${s.id}" data-field="category_id" data-cast="nullable">
+        <option value="">(none)</option>
+        ${state.categories.filter((c) => !c.is_archived && c.kind === "expense").map((c) => `<option value="${c.id}" ${c.id === s.category_id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
+      </select></td>
+      <td><select class="cell" data-table="subscriptions" data-id="${s.id}" data-field="status">
+        ${["active", "paused", "cancelled"].map((v) => `<option value="${v}" ${s.status === v ? "selected" : ""}>${v}</option>`).join("")}
+      </select></td>
+      <td class="row-actions"><button class="icon-btn" data-archive-sub="${s.id}" title="Delete">&#128465;</button></td>
+    </tr>`;
+  }).join("");
+  const candidates = detectSubscriptionCandidates();
+  const candidateRows = candidates.map((c, i) => `<tr>
+    <td>${esc(c.name)}</td>
+    <td class="num">${fmtMoney(c.amount)}</td>
+    <td>${SUB_FREQUENCIES[c.frequency].label}</td>
+    <td class="muted">${c.count}x seen, last ${c.lastDate}</td>
+    <td><button class="btn secondary" data-add-candidate="${i}">+ Add</button></td>
+  </tr>`).join("");
+  return `
+  <div class="grid-3">
+    <div class="card"><div class="stat"><div class="label">Active subscriptions</div><div class="value">${active.length}</div></div></div>
+    <div class="card"><div class="stat"><div class="label">Monthly cost</div><div class="value">${fmtMoney(totalMonthly)}</div></div></div>
+    <div class="card"><div class="stat"><div class="label">Annual cost</div><div class="value">${fmtMoney(totalAnnual)}</div></div></div>
+  </div>
+  <div class="card">
+    <h2>Subscriptions &amp; memberships</h2>
+    <table><thead><tr><th>Name</th><th class="num">Amount</th><th>Frequency</th><th class="num">≈ Monthly</th><th>Next renewal</th><th>Billed to</th><th>Category</th><th>Status</th><th></th></tr></thead>
+    <tbody>${rows || `<tr><td colspan="9" class="empty-hint">No subscriptions yet.</td></tr>`}</tbody></table>
+    <button class="btn secondary" id="addSub" style="margin-top:8px;">+ Add subscription</button>
+  </div>
+  <div class="card">
+    <h2>Detected from your transactions <small>recurring charges found in imported transactions that aren't tracked above yet</small></h2>
+    <table><thead><tr><th>Vendor</th><th class="num">Amount</th><th>Frequency</th><th></th><th></th></tr></thead>
+    <tbody>${candidateRows || `<tr><td colspan="5" class="empty-hint">No new recurring charges detected.</td></tr>`}</tbody></table>
+  </div>`;
+}
+function wireSubscriptions() {
+  document.getElementById("addSub").onclick = async () => {
+    const r = await insertRow("subscriptions", { name: "New subscription", amount: 0, frequency: "monthly", sort_order: state.subscriptions.length });
+    if (r) { state.subscriptions.push(r); renderTab(); }
+  };
+  document.querySelectorAll("[data-archive-sub]").forEach((b) => b.onclick = async () => {
+    const id = b.dataset.archiveSub;
+    if (await updateRow("subscriptions", id, { is_archived: true })) {
+      const s = state.subscriptions.find((x) => x.id === id); if (s) s.is_archived = true;
+      renderTab();
+    }
+  });
+  const candidates = detectSubscriptionCandidates();
+  document.querySelectorAll("[data-add-candidate]").forEach((b) => b.onclick = async () => {
+    const c = candidates[+b.dataset.addCandidate];
+    if (!c) return;
+    const r = await insertRow("subscriptions", {
+      name: c.name, amount: c.amount, frequency: c.frequency,
+      category_id: c.category_id, account_id: c.account_id, sort_order: state.subscriptions.length,
+    });
+    if (r) { state.subscriptions.push(r); toast(`Added ${c.name}.`); renderTab(); }
+  });
+  wireAutosave();
+}
+
+// ───────────────────────────── assets tab ─────────────────────────────
+
+const ASSET_TYPES = {
+  stock: "Individual stock",
+  etf_fund: "ETF / mutual fund",
+  crypto: "Crypto",
+  private_equity: "Private equity",
+  llc_k1: "LLC / K-1 stake",
+  real_estate: "Real estate",
+  other: "Other",
+};
+function renderAssets() {
+  const assets = state.assets.filter((a) => !a.is_archived);
+  const total = assets.reduce((sum, a) => sum + Number(a.current_value || 0), 0);
+  const totalCost = assets.reduce((sum, a) => sum + Number(a.cost_basis || 0), 0);
+  const gain = total - totalCost;
+  const byType = {};
+  for (const a of assets) byType[a.type] = (byType[a.type] || 0) + Number(a.current_value || 0);
+  const typeEntries = Object.entries(byType).filter(([, v]) => v > 0);
+  const rows = assets.map((a) => {
+    const linkedSrc = state.incomeSources.find((s) => s.id === a.linked_income_source_id);
+    const assetGain = Number(a.current_value || 0) - Number(a.cost_basis || 0);
+    return `<tr>
+      <td><input class="cell" data-table="assets" data-id="${a.id}" data-field="name" value="${esc(a.name)}" /></td>
+      <td><select class="cell" data-table="assets" data-id="${a.id}" data-field="type">
+        ${Object.entries(ASSET_TYPES).map(([k, v]) => `<option value="${k}" ${a.type === k ? "selected" : ""}>${v}</option>`).join("")}
+      </select></td>
+      <td><input class="cell" data-table="assets" data-id="${a.id}" data-field="ticker" value="${esc(a.ticker || "")}" placeholder="—" style="width:70px" /></td>
+      <td class="num"><input class="cell num-input" data-table="assets" data-id="${a.id}" data-field="quantity" data-cast="number" type="text" inputmode="decimal" step="0.000001" value="${a.quantity ?? ""}" placeholder="—" style="width:80px" /></td>
+      <td class="num"><input class="cell num-input" data-table="assets" data-id="${a.id}" data-field="cost_basis" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${a.cost_basis ?? ""}" placeholder="—" /></td>
+      <td class="num"><input class="cell num-input" data-table="assets" data-id="${a.id}" data-field="current_value" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${a.current_value}" /></td>
+      <td class="num" style="color:var(--${assetGain >= 0 ? "good" : "bad"})">${a.cost_basis ? fmtMoney(assetGain) : "—"}</td>
+      <td><input class="cell" data-table="assets" data-id="${a.id}" data-field="last_updated" type="date" value="${a.last_updated || ""}" /></td>
+      <td><select class="cell" data-table="assets" data-id="${a.id}" data-field="linked_income_source_id" data-cast="nullable">
+        <option value="">(none)</option>
+        ${state.incomeSources.filter((s) => !s.is_archived).map((s) => `<option value="${s.id}" ${s.id === a.linked_income_source_id ? "selected" : ""}>${esc(s.name)}</option>`).join("")}
+      </select></td>
+      <td class="row-actions"><button class="icon-btn" data-archive-asset="${a.id}" title="Delete">&#128465;</button></td>
+    </tr>`;
+  }).join("");
+  return `
+  <div class="grid-3">
+    <div class="card"><div class="stat"><div class="label">Total value</div><div class="value">${fmtMoney(total)}</div></div></div>
+    <div class="card"><div class="stat"><div class="label">Total cost basis</div><div class="value">${fmtMoney(totalCost)}</div></div></div>
+    <div class="card"><div class="stat"><div class="label">Unrealized gain/loss</div><div class="value ${gain >= 0 ? "good" : "bad"}">${fmtMoney(gain)}</div></div></div>
+  </div>
+  <div class="card">
+    <h2>Mix by type</h2>
+    ${typeEntries.length ? `<div class="chart-wrap"><canvas id="assetMixChart"></canvas></div>` : `<div class="empty-hint">Add an asset to see the mix.</div>`}
+  </div>
+  <div class="card">
+    <h2>Stocks &amp; private investments <small>counted toward Net Worth on the Dashboard</small></h2>
+    <table><thead><tr><th>Name</th><th>Type</th><th>Ticker</th><th class="num">Qty</th><th class="num">Cost basis</th><th class="num">Current value</th><th class="num">Gain/loss</th><th>Last updated</th><th>Linked income</th><th></th></tr></thead>
+    <tbody>${rows || `<tr><td colspan="10" class="empty-hint">No assets yet.</td></tr>`}</tbody></table>
+    <button class="btn secondary" id="addAsset" style="margin-top:8px;">+ Add asset</button>
+  </div>`;
+}
+function wireAssets() {
+  document.getElementById("addAsset").onclick = async () => {
+    const r = await insertRow("assets", { name: "New asset", type: "stock", current_value: 0, sort_order: state.assets.length });
+    if (r) { state.assets.push(r); renderTab(); }
+  };
+  document.querySelectorAll("[data-archive-asset]").forEach((b) => b.onclick = async () => {
+    const id = b.dataset.archiveAsset;
+    if (await updateRow("assets", id, { is_archived: true })) {
+      const a = state.assets.find((x) => x.id === id); if (a) a.is_archived = true;
+      renderTab();
+    }
+  });
+  wireAutosave();
+  const assets = state.assets.filter((a) => !a.is_archived);
+  const byType = {};
+  for (const a of assets) byType[a.type] = (byType[a.type] || 0) + Number(a.current_value || 0);
+  const typeEntries = Object.entries(byType).filter(([, v]) => v > 0);
+  if (typeEntries.length) {
+    const ctx = document.getElementById("assetMixChart");
+    state.charts.assetMix = new Chart(ctx, {
+      type: "doughnut",
+      data: {
+        labels: typeEntries.map(([k]) => ASSET_TYPES[k] || k),
+        datasets: [{ data: typeEntries.map(([, v]) => v), backgroundColor: palette(typeEntries.length) }],
+      },
+      options: { plugins: { legend: { position: "bottom", labels: { color: fgColor() } } } },
+    });
+  }
 }
 
 // ───────────────────────────── boot ─────────────────────────────

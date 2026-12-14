@@ -155,6 +155,47 @@ create table if not exists income_sources (
 alter table budget_categories add column if not exists linked_income_source_id uuid references income_sources(id) on delete set null;
 
 -- ─────────────────────────────────────────────────────────────────────────
+-- Subscriptions: recurring memberships/services tracked separately from
+-- one-off budget categories, with renewal date and billing account/card.
+-- ─────────────────────────────────────────────────────────────────────────
+create table if not exists subscriptions (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  name text not null,
+  amount numeric(14,2) not null default 0,  -- per-payment amount
+  frequency text not null default 'monthly' check (frequency in ('weekly','biweekly','monthly','quarterly','semiannual','annual')),
+  category_id uuid references budget_categories(id) on delete set null,
+  account_id uuid references accounts(id) on delete set null,  -- which account/card this bills to
+  next_renewal_date date,
+  status text not null default 'active' check (status in ('active','paused','cancelled')),
+  notes text,
+  is_archived boolean not null default false,
+  sort_order int not null default 0,
+  created_at timestamptz not null default now()
+);
+
+-- ─────────────────────────────────────────────────────────────────────────
+-- Assets: stocks/funds/crypto/private investments tracked outside of
+-- "accounts" (which are bank/card balances). Counts toward net worth.
+-- ─────────────────────────────────────────────────────────────────────────
+create table if not exists assets (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  name text not null,
+  type text not null default 'stock' check (type in ('stock','etf_fund','crypto','private_equity','llc_k1','real_estate','other')),
+  ticker text,
+  quantity numeric(18,6),
+  cost_basis numeric(14,2),
+  current_value numeric(14,2) not null default 0,
+  last_updated date,
+  linked_income_source_id uuid references income_sources(id) on delete set null,  -- e.g. a K-1 LLC that also pays distributions
+  notes text,
+  is_archived boolean not null default false,
+  sort_order int not null default 0,
+  created_at timestamptz not null default now()
+);
+
+-- ─────────────────────────────────────────────────────────────────────────
 -- Row Level Security — every table is private to the signed-in user who
 -- owns the row. The anon key embedded in the static site can do NOTHING
 -- without a logged-in session.
@@ -165,12 +206,14 @@ alter table transactions enable row level security;
 alter table allocations enable row level security;
 alter table goals enable row level security;
 alter table income_sources enable row level security;
+alter table subscriptions enable row level security;
+alter table assets enable row level security;
 
 do $$
 declare
   t text;
 begin
-  for t in select unnest(array['accounts','budget_categories','transactions','allocations','goals','income_sources'])
+  for t in select unnest(array['accounts','budget_categories','transactions','allocations','goals','income_sources','subscriptions','assets'])
   loop
     execute format('drop policy if exists "owner_select" on %I', t);
     execute format('drop policy if exists "owner_insert" on %I', t);
