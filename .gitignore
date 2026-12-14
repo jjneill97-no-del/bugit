@@ -1,2 +1,5 @@
 .DS_Store
 Thumbs.db
+
+# Real bank data — never gets committed to the (public) repo
+/bank-imports/

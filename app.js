@@ -168,6 +168,7 @@ function render() {
     </header>
     <nav class="tabs">
       ${tabBtn("dashboard", "Dashboard")}
+      ${tabBtn("income", "Income")}
       ${tabBtn("budget", "Budget")}
       ${tabBtn("accounts", "Accounts & Allocation")}
       ${tabBtn("reconcile", "Reconcile")}
@@ -188,6 +189,7 @@ function renderTab() {
   Object.values(state.charts).forEach((ch) => ch && ch.destroy());
   state.charts = {};
   if (state.tab === "dashboard") { c.innerHTML = renderDashboard(); wireDashboard(); }
+  else if (state.tab === "income") { c.innerHTML = renderIncomeSources(); wireIncomeSources(); }
   else if (state.tab === "budget") { c.innerHTML = renderBudget(); wireBudget(); }
   else if (state.tab === "accounts") { c.innerHTML = renderAccounts(); wireAccounts(); }
   else if (state.tab === "reconcile") { c.innerHTML = renderReconcile(); wireReconcile(); }
@@ -1107,7 +1109,6 @@ function renderProfile() {
   const field = (label, inner) => `<div style="margin-bottom:12px;"><label class="muted" style="display:block;margin-bottom:3px;">${label}</label>${inner}</div>`;
   const sel = (id, options, value) => `<select id="${id}">${options.map(([v, l]) => `<option value="${v}" ${v === (value || "") ? "selected" : ""}>${l}</option>`).join("")}</select>`;
   return `
-  ${renderIncomeSources()}
   <div class="card">
     <h2>Profile <small>context used only to tailor advice — never shown to anyone, not used in any budget math</small></h2>
     <div class="grid-2">
@@ -1139,7 +1140,6 @@ function renderProfile() {
   </div>`;
 }
 async function wireProfile() {
-  wireIncomeSources();
   wireAutosave();
   document.getElementById("saveProfileBtn").onclick = async () => {
     const val = (id) => document.getElementById(id).value;
