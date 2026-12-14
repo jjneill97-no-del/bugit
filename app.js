@@ -929,6 +929,20 @@ function federalMarginalRate(taxableIncome, filingStatus) {
 function incomeTaxableWagesAnnual(s) {
   return incomeAnnualAmount(s) - incomeDeductionsPerPayment(s) * (INCOME_FREQUENCIES[s.frequency]?.perYear ?? 1);
 }
+// How much should THIS source's per-paycheck 401k/HSA deduction be to hit the annual
+// limit, net of whatever's already being contributed (from this source or any other)?
+function computeMaxDeductionPerPaycheck(sourceId, deductionField, limitProfileField) {
+  const limit = state.profile?.[limitProfileField];
+  if (limit == null) return null;
+  const rows = state.incomeSources.filter((s) => !s.is_archived);
+  const src = rows.find((s) => s.id === sourceId);
+  if (!src) return null;
+  const perYear = (s) => INCOME_FREQUENCIES[s.frequency]?.perYear ?? 1;
+  const totalAnnual = rows.reduce((sum, r) => sum + Number(r[deductionField] || 0) * perYear(r), 0);
+  const otherAnnual = totalAnnual - Number(src[deductionField] || 0) * perYear(src);
+  const remaining = Math.max(0, Number(limit) - otherAnnual);
+  return remaining / perYear(src);
+}
 // Aggregate tax context shared by Income Sources summary and Budget's timing-aware sync —
 // computed once from the full income source list + profile so every per-source net
 // calculation uses the same withholding assumptions.
@@ -1063,9 +1077,15 @@ function renderIncomeSources() {
               <span class="muted">or</span>
               <input type="text" inputmode="decimal" step="0.1" placeholder="%" data-pct401k-of="${s.id}" style="width:50px;" />
               <span class="muted">%</span>
+              <button type="button" class="btn secondary" data-max401k="${s.id}" title="Set to whatever's needed to hit your annual 401k limit">Max</button>
             </div>
           </div>
-          <div><label class="muted" style="display:block;">HSA (this paycheck)</label><input class="cell num-input" data-table="income_sources" data-id="${s.id}" data-field="deduction_hsa" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${s.deduction_hsa ?? 0}" style="width:110px;" /></div>
+          <div><label class="muted" style="display:block;">HSA (this paycheck)</label>
+            <div style="display:flex;gap:4px;align-items:center;">
+              <input class="cell num-input" id="dedhsa_${s.id}" data-table="income_sources" data-id="${s.id}" data-field="deduction_hsa" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${s.deduction_hsa ?? 0}" style="width:110px;" />
+              <button type="button" class="btn secondary" data-max-hsa="${s.id}" title="Set to whatever's needed to hit your annual HSA limit">Max</button>
+            </div>
+          </div>
           <div><label class="muted" style="display:block;">Other pre-tax (insurance, etc.)</label><input class="cell num-input" data-table="income_sources" data-id="${s.id}" data-field="deduction_other" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${s.deduction_other ?? 0}" style="width:110px;" /></div>
         </div>
         ${isW2 ? `<div class="muted" style="padding:4px 0 8px;">Est. Social Security ${fmtMoney(ssThis)} &middot; Medicare ${fmtMoney(medThis)} &middot; Federal w/h ${fmtMoney(fedThis)} (${wPct.fed.toFixed(1)}%${s.pay_type !== "bonus" && usingAutoFed ? ", auto" : ""}) &middot; State w/h ${fmtMoney(stateThis)} (${wPct.state.toFixed(1)}%)</div>` : ""}
@@ -1140,6 +1160,22 @@ function wireIncomeSources() {
     const dollarInput = document.getElementById(`ded401k_${id}`);
     dollarInput.value = (Number(pctInput.value || 0) / 100 * incomePerPaymentAmount(s)).toFixed(2);
     dollarInput.dispatchEvent(new Event("change"));
+  });
+  document.querySelectorAll("[data-max401k]").forEach((b) => b.onclick = () => {
+    const id = b.dataset.max401k;
+    const max = computeMaxDeductionPerPaycheck(id, "deduction_401k", "contribution_limit_401k");
+    if (max == null) { toast("Set your 401k annual contribution limit in Profile first.", true); return; }
+    const input = document.getElementById(`ded401k_${id}`);
+    input.value = max.toFixed(2);
+    input.dispatchEvent(new Event("change"));
+  });
+  document.querySelectorAll("[data-max-hsa]").forEach((b) => b.onclick = () => {
+    const id = b.dataset.maxHsa;
+    const max = computeMaxDeductionPerPaycheck(id, "deduction_hsa", "contribution_limit_hsa");
+    if (max == null) { toast("Set your HSA annual contribution limit in Profile first.", true); return; }
+    const input = document.getElementById(`dedhsa_${id}`);
+    input.value = max.toFixed(2);
+    input.dispatchEvent(new Event("change"));
   });
   document.querySelectorAll("[data-toggle-deductions]").forEach((b) => b.onclick = () => {
     const id = b.dataset.toggleDeductions;
