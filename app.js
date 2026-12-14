@@ -356,7 +356,7 @@ function renderBudget() {
     const variance = c.kind === "expense" ? planned - actual : actual - planned;
     const plannedCell = linkedSrc
       ? `<span title="Linked to income source — edit amount/frequency/deductions in Profile">🔗 ${fmtMoney(planned)}${approx ? " <span class='muted'>(approx)</span>" : ""}</span>`
-      : `<input class="cell num-input" data-table="budget_categories" data-id="${c.id}" data-field="planned_amount" data-cast="number" type="number" step="0.01" value="${c.planned_amount}" />`;
+      : `<input class="cell num-input" data-table="budget_categories" data-id="${c.id}" data-field="planned_amount" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${c.planned_amount}" />`;
     return `<tr>
       <td><input class="cell" data-table="budget_categories" data-id="${c.id}" data-field="name" value="${esc(c.name)}" /></td>
       <td class="num">${plannedCell}</td>
@@ -504,10 +504,10 @@ function renderAccounts() {
       ${["checking", "savings", "investment", "debt", "other"].map((t) => `<option value="${t}" ${a.type === t ? "selected" : ""}>${t}</option>`).join("")}
     </select></td>
     <td><input class="cell" data-table="accounts" data-id="${a.id}" data-field="institution" value="${esc(a.institution || "")}" /></td>
-    <td class="num"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="balance" data-cast="number" type="number" step="0.01" value="${a.balance}" /></td>
-    <td class="num"><span style="white-space:nowrap;display:inline-flex;align-items:center;gap:3px;"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_pct" data-cast="number" type="number" step="0.1" value="${a.allocation_pct}" style="width:60px" />%</span></td>
-    <td class="num"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_fixed" data-cast="number" type="number" step="0.01" placeholder="—" value="${a.allocation_fixed ?? ""}" /></td>
-    <td class="num"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_priority" data-cast="number" type="number" step="1" value="${a.allocation_priority}" style="width:50px" /></td>
+    <td class="num"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="balance" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${a.balance}" /></td>
+    <td class="num"><span style="white-space:nowrap;display:inline-flex;align-items:center;gap:3px;"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_pct" data-cast="number" type="text" inputmode="decimal" step="0.1" value="${a.allocation_pct}" style="width:60px" />%</span></td>
+    <td class="num"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_fixed" data-cast="number" type="text" inputmode="decimal" step="0.01" placeholder="—" value="${a.allocation_fixed ?? ""}" /></td>
+    <td class="num"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_priority" data-cast="number" type="text" inputmode="decimal" step="1" value="${a.allocation_priority}" style="width:50px" /></td>
     <td class="row-actions"><button class="icon-btn" data-archive-acc="${a.id}" title="Archive">&#128465;</button></td>
   </tr>`).join("");
 
@@ -529,7 +529,7 @@ function renderAccounts() {
   <div class="card">
     <h2>Allocate leftover cash</h2>
     <div style="display:flex;gap:10px;align-items:end;flex-wrap:wrap;">
-      <div><label class="muted">Amount to allocate</label><br/><input type="number" id="allocAmount" step="0.01" placeholder="0.00" /></div>
+      <div><label class="muted">Amount to allocate</label><br/><input type="text" inputmode="decimal" id="allocAmount" step="0.01" placeholder="0.00" /></div>
       <div><label class="muted">Month</label><br/><input type="text" id="allocMonth" value="${state.month}" style="width:100px" /></div>
       <button class="btn secondary" id="previewAllocBtn">Preview</button>
     </div>
@@ -806,7 +806,7 @@ function goalCard(g) {
         <label class="muted">Name</label>
         <input class="cell" data-table="goals" data-id="${g.id}" data-field="name" value="${esc(g.name)}" />
         <label class="muted" style="margin-top:8px;display:block;">Target amount</label>
-        <input class="cell num-input" data-table="goals" data-id="${g.id}" data-field="target_amount" data-cast="number" type="number" step="0.01" value="${g.target_amount}" />
+        <input class="cell num-input" data-table="goals" data-id="${g.id}" data-field="target_amount" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${g.target_amount}" />
         <label class="muted" style="margin-top:8px;display:block;">Target date</label>
         <input class="cell" data-table="goals" data-id="${g.id}" data-field="target_date" type="date" value="${g.target_date || ""}" />
       </div>
@@ -817,7 +817,7 @@ function goalCard(g) {
           ${state.accounts.filter((a) => !a.is_archived).map((a) => `<option value="${a.id}" ${a.id === g.linked_account_id ? "selected" : ""}>${esc(a.name)}</option>`).join("")}
         </select>
         ${!g.linked_account_id ? `<label class="muted" style="margin-top:8px;display:block;">Current amount</label>
-          <input class="cell num-input" data-table="goals" data-id="${g.id}" data-field="manual_current_amount" data-cast="number" type="number" step="0.01" value="${g.manual_current_amount ?? 0}" />` : ""}
+          <input class="cell num-input" data-table="goals" data-id="${g.id}" data-field="manual_current_amount" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${g.manual_current_amount ?? 0}" />` : ""}
         <label class="muted" style="margin-top:8px;display:block;">Notes</label>
         <input class="cell" data-table="goals" data-id="${g.id}" data-field="notes" value="${esc(g.notes || "")}" />
       </div>
@@ -1059,14 +1059,14 @@ function renderIncomeSources() {
         <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end;padding:6px 0;">
           <div><label class="muted" style="display:block;">401k (this paycheck)</label>
             <div style="display:flex;gap:4px;align-items:center;">
-              <input class="cell num-input" id="ded401k_${s.id}" data-table="income_sources" data-id="${s.id}" data-field="deduction_401k" data-cast="number" type="number" step="0.01" value="${s.deduction_401k ?? 0}" style="width:95px;" />
+              <input class="cell num-input" id="ded401k_${s.id}" data-table="income_sources" data-id="${s.id}" data-field="deduction_401k" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${s.deduction_401k ?? 0}" style="width:95px;" />
               <span class="muted">or</span>
-              <input type="number" step="0.1" placeholder="%" data-pct401k-of="${s.id}" style="width:50px;" />
+              <input type="text" inputmode="decimal" step="0.1" placeholder="%" data-pct401k-of="${s.id}" style="width:50px;" />
               <span class="muted">%</span>
             </div>
           </div>
-          <div><label class="muted" style="display:block;">HSA (this paycheck)</label><input class="cell num-input" data-table="income_sources" data-id="${s.id}" data-field="deduction_hsa" data-cast="number" type="number" step="0.01" value="${s.deduction_hsa ?? 0}" style="width:110px;" /></div>
-          <div><label class="muted" style="display:block;">Other pre-tax (insurance, etc.)</label><input class="cell num-input" data-table="income_sources" data-id="${s.id}" data-field="deduction_other" data-cast="number" type="number" step="0.01" value="${s.deduction_other ?? 0}" style="width:110px;" /></div>
+          <div><label class="muted" style="display:block;">HSA (this paycheck)</label><input class="cell num-input" data-table="income_sources" data-id="${s.id}" data-field="deduction_hsa" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${s.deduction_hsa ?? 0}" style="width:110px;" /></div>
+          <div><label class="muted" style="display:block;">Other pre-tax (insurance, etc.)</label><input class="cell num-input" data-table="income_sources" data-id="${s.id}" data-field="deduction_other" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${s.deduction_other ?? 0}" style="width:110px;" /></div>
         </div>
         ${isW2 ? `<div class="muted" style="padding:4px 0 8px;">Est. Social Security ${fmtMoney(ssThis)} &middot; Medicare ${fmtMoney(medThis)} &middot; Federal w/h ${fmtMoney(fedThis)} (${wPct.fed.toFixed(1)}%${s.pay_type !== "bonus" && usingAutoFed ? ", auto" : ""}) &middot; State w/h ${fmtMoney(stateThis)} (${wPct.state.toFixed(1)}%)</div>` : ""}
         <div class="muted">Net this paycheck: <strong>${fmtMoney(net)}</strong>${isW2 ? "" : " (pre-tax deductions only — no payroll tax estimate for this treatment)"}</div>
@@ -1074,7 +1074,7 @@ function renderIncomeSources() {
     </tr>` : "";
     return `<tr>
     <td><input class="cell" data-table="income_sources" data-id="${s.id}" data-field="name" value="${esc(s.name)}" /></td>
-    <td class="num"><input class="cell num-input" data-table="income_sources" data-id="${s.id}" data-field="amount" data-cast="number" type="number" step="0.01" value="${s.amount}" style="min-width:100px;" /></td>
+    <td class="num"><input class="cell num-input" data-table="income_sources" data-id="${s.id}" data-field="amount" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${s.amount}" style="min-width:100px;" /></td>
     <td><select class="cell" data-table="income_sources" data-id="${s.id}" data-field="frequency">${Object.entries(INCOME_FREQUENCIES).map(([v, m]) => `<option value="${v}" ${v === s.frequency ? "selected" : ""}>${m.label}</option>`).join("")}</select></td>
     <td><input class="cell" data-table="income_sources" data-id="${s.id}" data-field="next_payment_date" type="date" value="${s.next_payment_date || ""}" style="min-width:140px;" /></td>
     <td><select class="cell" data-table="income_sources" data-id="${s.id}" data-field="pay_type">${Object.entries(INCOME_PAY_TYPES).map(([v, l]) => `<option value="${v}" ${v === s.pay_type ? "selected" : ""}>${l}</option>`).join("")}</select></td>
@@ -1164,26 +1164,26 @@ function renderProfile() {
     <h2>Profile <small>context used only to tailor advice — never shown to anyone, not used in any budget math</small></h2>
     <div class="grid-2">
       <div>
-        ${field("Birth year" + (age != null ? ` (age ~${age})` : ""), `<input type="number" step="1" min="1900" max="2100" id="pf_birth_year" placeholder="e.g. 1997" value="${p.birth_year ?? ""}" />`)}
+        ${field("Birth year" + (age != null ? ` (age ~${age})` : ""), `<input type="text" inputmode="decimal" step="1" min="1900" max="2100" id="pf_birth_year" placeholder="e.g. 1997" value="${p.birth_year ?? ""}" />`)}
         ${field("Employment status", sel("pf_employment_status", [["", "—"], ["w2", "W-2 employee"], ["self_employed", "Self-employed"], ["unemployed", "Unemployed"], ["retired", "Retired"], ["other", "Other"]], p.employment_status))}
         ${field("Pay frequency", sel("pf_pay_frequency", [["", "—"], ["weekly", "Weekly"], ["biweekly", "Biweekly"], ["semimonthly", "Semimonthly"], ["monthly", "Monthly"]], p.pay_frequency))}
         ${field("Filing status", sel("pf_filing_status", [["", "—"], ["single", "Single"], ["married_joint", "Married filing jointly"], ["married_separate", "Married filing separately"], ["head_of_household", "Head of household"]], p.filing_status))}
         ${field("State (2-letter)", `<input type="text" id="pf_state" maxlength="2" style="width:60px;text-transform:uppercase;" value="${esc(p.state || "")}" />`)}
-        ${field("Dependents", `<input type="number" step="1" id="pf_dependents" value="${p.dependents ?? 0}" />`)}
+        ${field("Dependents", `<input type="text" inputmode="decimal" step="1" id="pf_dependents" value="${p.dependents ?? 0}" />`)}
       </div>
       <div>
         ${field("Risk tolerance", sel("pf_risk_tolerance", [["", "—"], ["conservative", "Conservative"], ["moderate", "Moderate"], ["aggressive", "Aggressive"]], p.risk_tolerance))}
-        ${field("Target retirement age", `<input type="number" step="1" id="pf_retirement_target_age" value="${p.retirement_target_age ?? ""}" />`)}
-        ${field("Employer 401k match — matches this % of your contribution", `<input type="number" step="0.1" id="pf_employer_match_pct" value="${p.employer_match_pct ?? ""}" />`)}
-        ${field("...up to this % of salary contributed", `<input type="number" step="0.1" id="pf_employer_match_limit_pct" value="${p.employer_match_limit_pct ?? ""}" />`)}
-        ${field("401k annual contribution limit <span class='muted'>(this year's IRS elective-deferral limit — check irs.gov, it changes yearly)</span>", `<input type="number" step="1" id="pf_contribution_limit_401k" value="${p.contribution_limit_401k ?? ""}" />`)}
+        ${field("Target retirement age", `<input type="text" inputmode="decimal" step="1" id="pf_retirement_target_age" value="${p.retirement_target_age ?? ""}" />`)}
+        ${field("Employer 401k match — matches this % of your contribution", `<input type="text" inputmode="decimal" step="0.1" id="pf_employer_match_pct" value="${p.employer_match_pct ?? ""}" />`)}
+        ${field("...up to this % of salary contributed", `<input type="text" inputmode="decimal" step="0.1" id="pf_employer_match_limit_pct" value="${p.employer_match_limit_pct ?? ""}" />`)}
+        ${field("401k annual contribution limit <span class='muted'>(this year's IRS elective-deferral limit — check irs.gov, it changes yearly)</span>", `<input type="text" inputmode="decimal" step="1" id="pf_contribution_limit_401k" value="${p.contribution_limit_401k ?? ""}" />`)}
         ${field("On an HSA-eligible health plan?", `<input type="checkbox" id="pf_hsa_eligible" ${p.hsa_eligible ? "checked" : ""} />`)}
-        ${field("HSA annual contribution limit <span class='muted'>(this year's IRS limit — self-only vs family differ)</span>", `<input type="number" step="1" id="pf_contribution_limit_hsa" value="${p.contribution_limit_hsa ?? ""}" />`)}
-        ${field("Social Security wage base <span class='muted'>(the SSA's cap — SS tax stops above this; leave blank to use our 2025 estimate of $176,100, verify at ssa.gov since it adjusts yearly)</span>", `<input type="number" step="1" id="pf_ss_wage_base" value="${p.ss_wage_base ?? ""}" />`)}
-        ${field("Regular paycheck federal withholding % <span class='muted'>(leave blank to auto-calculate from your total income in Income Sources — fill in only if you've got a more precise number off a real paystub)</span>", `<input type="number" step="0.1" id="pf_fed_withholding_pct" value="${p.fed_withholding_pct ?? ""}" />`)}
-        ${field("Regular paycheck state withholding %", `<input type="number" step="0.1" id="pf_state_withholding_pct" value="${p.state_withholding_pct ?? ""}" />`)}
-        ${field("Bonus/supplemental federal withholding % <span class='muted'>(leave blank to default to the standard 22% flat supplemental rate — confirm on a real bonus paystub if you can)</span>", `<input type="number" step="0.1" id="pf_supplemental_fed_withholding_pct" value="${p.supplemental_fed_withholding_pct ?? ""}" />`)}
-        ${field("Bonus/supplemental state withholding %", `<input type="number" step="0.1" id="pf_supplemental_state_withholding_pct" value="${p.supplemental_state_withholding_pct ?? ""}" />`)}
+        ${field("HSA annual contribution limit <span class='muted'>(this year's IRS limit — self-only vs family differ)</span>", `<input type="text" inputmode="decimal" step="1" id="pf_contribution_limit_hsa" value="${p.contribution_limit_hsa ?? ""}" />`)}
+        ${field("Social Security wage base <span class='muted'>(the SSA's cap — SS tax stops above this; leave blank to use our 2025 estimate of $176,100, verify at ssa.gov since it adjusts yearly)</span>", `<input type="text" inputmode="decimal" step="1" id="pf_ss_wage_base" value="${p.ss_wage_base ?? ""}" />`)}
+        ${field("Regular paycheck federal withholding % <span class='muted'>(leave blank to auto-calculate from your total income in Income Sources — fill in only if you've got a more precise number off a real paystub)</span>", `<input type="text" inputmode="decimal" step="0.1" id="pf_fed_withholding_pct" value="${p.fed_withholding_pct ?? ""}" />`)}
+        ${field("Regular paycheck state withholding %", `<input type="text" inputmode="decimal" step="0.1" id="pf_state_withholding_pct" value="${p.state_withholding_pct ?? ""}" />`)}
+        ${field("Bonus/supplemental federal withholding % <span class='muted'>(leave blank to default to the standard 22% flat supplemental rate — confirm on a real bonus paystub if you can)</span>", `<input type="text" inputmode="decimal" step="0.1" id="pf_supplemental_fed_withholding_pct" value="${p.supplemental_fed_withholding_pct ?? ""}" />`)}
+        ${field("Bonus/supplemental state withholding %", `<input type="text" inputmode="decimal" step="0.1" id="pf_supplemental_state_withholding_pct" value="${p.supplemental_state_withholding_pct ?? ""}" />`)}
         ${field("Notes (debts/rates, upcoming plans, anything else)", `<textarea id="pf_notes" rows="4" style="width:100%;">${esc(p.notes || "")}</textarea>`)}
       </div>
     </div>
