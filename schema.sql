@@ -12,13 +12,18 @@ create table if not exists accounts (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
   name text not null,
-  type text not null check (type in ('checking','savings','investment','debt','other')),
+  type text not null check (type in ('checking','savings','investment','debt','other','401k')),
   institution text,
   balance numeric(14,2) not null default 0,
   allocation_pct numeric(5,2) not null default 0,       -- % share of leftover cash, split among accounts with pct > 0
   allocation_fixed numeric(14,2),                        -- optional: fill this $ amount first, before pct split
   allocation_priority int not null default 0,            -- lower runs first when filling fixed amounts
   is_primary boolean not null default false,             -- the one account projections assume expenses are paid from
+  -- for type='401k': the anchor point from your last real statement. The app projects
+  -- forward from here using linked income sources' contributions + employer match
+  -- (no market growth/loss modeled — that only updates when you reconcile a new statement).
+  last_reconciled_balance numeric(14,2),
+  last_reconciled_date date,
   is_archived boolean not null default false,
   sort_order int not null default 0,
   created_at timestamptz not null default now()
@@ -145,6 +150,7 @@ create table if not exists income_sources (
   deduction_hsa numeric(14,2) not null default 0,    -- pre-tax, per payment — never hits the bank account
   deduction_other numeric(14,2) not null default 0,  -- other pre-tax (health/dental/vision insurance, etc.)
   deposit_account_id uuid references accounts(id) on delete set null,  -- which account this income lands in, for balance projections
+  k401_account_id uuid references accounts(id) on delete set null,     -- which 401k account this source's deduction_401k + employer match feeds
   is_archived boolean not null default false,
   sort_order int not null default 0,
   created_at timestamptz not null default now()
@@ -196,6 +202,22 @@ create table if not exists assets (
 );
 
 -- ─────────────────────────────────────────────────────────────────────────
+-- 401k ledger: individual line items from a real statement (employee
+-- contribution, employer match, gain/loss, fees, dividends), kept for your
+-- own audit trail alongside the account's last_reconciled_balance/date.
+-- ─────────────────────────────────────────────────────────────────────────
+create table if not exists k401_entries (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  account_id uuid not null references accounts(id) on delete cascade,
+  entry_date date not null,
+  kind text not null check (kind in ('employee_contribution','employer_match','gain_loss','fee','dividend','other')),
+  amount numeric(14,2) not null,
+  notes text,
+  created_at timestamptz not null default now()
+);
+
+-- ─────────────────────────────────────────────────────────────────────────
 -- Row Level Security — every table is private to the signed-in user who
 -- owns the row. The anon key embedded in the static site can do NOTHING
 -- without a logged-in session.
@@ -208,12 +230,13 @@ alter table goals enable row level security;
 alter table income_sources enable row level security;
 alter table subscriptions enable row level security;
 alter table assets enable row level security;
+alter table k401_entries enable row level security;
 
 do $$
 declare
   t text;
 begin
-  for t in select unnest(array['accounts','budget_categories','transactions','allocations','goals','income_sources','subscriptions','assets'])
+  for t in select unnest(array['accounts','budget_categories','transactions','allocations','goals','income_sources','subscriptions','assets','k401_entries'])
   loop
     execute format('drop policy if exists "owner_select" on %I', t);
     execute format('drop policy if exists "owner_insert" on %I', t);

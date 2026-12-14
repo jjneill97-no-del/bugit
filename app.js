@@ -13,6 +13,8 @@ const state = {
   incomeSources: [],
   subscriptions: [],
   assets: [],
+  k401Entries: [],
+  expandedAccounts: new Set(),
   expandedIncome: new Set(),
   budgetWizardOpen: false,
   tab: "dashboard",
@@ -55,6 +57,10 @@ function parseMoneyStr(str) {
 }
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function todayISO() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 function toast(msg, isError) {
   const el = document.createElement("div");
@@ -106,7 +112,7 @@ function guessCategory(desc) {
 // ───────────────────────────── data access ─────────────────────────────
 
 async function loadAll() {
-  const [acc, cat, txn, alloc, goal, prof, inc, subs, assets] = await Promise.all([
+  const [acc, cat, txn, alloc, goal, prof, inc, subs, assets, k401] = await Promise.all([
     sb.from("accounts").select("*").order("sort_order"),
     sb.from("budget_categories").select("*").order("sort_order"),
     sb.from("transactions").select("*").order("txn_date", { ascending: false }),
@@ -116,8 +122,9 @@ async function loadAll() {
     sb.from("income_sources").select("*").order("sort_order"),
     sb.from("subscriptions").select("*").order("sort_order"),
     sb.from("assets").select("*").order("sort_order"),
+    sb.from("k401_entries").select("*").order("entry_date", { ascending: false }),
   ]);
-  for (const [name, r] of [["accounts", acc], ["categories", cat], ["transactions", txn], ["allocations", alloc], ["goals", goal], ["profile", prof], ["income sources", inc], ["subscriptions", subs], ["assets", assets]]) {
+  for (const [name, r] of [["accounts", acc], ["categories", cat], ["transactions", txn], ["allocations", alloc], ["goals", goal], ["profile", prof], ["income sources", inc], ["subscriptions", subs], ["assets", assets], ["401k entries", k401]]) {
     if (r.error) { toast(`Load failed (${name}): ${r.error.message}`, true); }
   }
   state.accounts = acc.data || [];
@@ -129,6 +136,7 @@ async function loadAll() {
   state.profile = prof.data || null;
   state.subscriptions = subs.data || [];
   state.assets = assets.data || [];
+  state.k401Entries = k401.data || [];
 }
 
 async function insertRow(table, row) {
@@ -200,7 +208,7 @@ function tabBtn(id, label) {
 // sitting in every other editable field into state first, so a field the user hasn't
 // blurred yet (and so hasn't saved) doesn't get wiped out by an unrelated save elsewhere.
 function harvestPendingEdits() {
-  const tables = { budget_categories: state.categories, accounts: state.accounts, goals: state.goals, income_sources: state.incomeSources, subscriptions: state.subscriptions, assets: state.assets };
+  const tables = { budget_categories: state.categories, accounts: state.accounts, goals: state.goals, income_sources: state.incomeSources, subscriptions: state.subscriptions, assets: state.assets, k401_entries: state.k401Entries };
   document.querySelectorAll("input.cell[data-table], select.cell[data-table], textarea.cell[data-table]").forEach((input) => {
     const { table, id, field, cast } = input.dataset;
     const list = tables[table];
@@ -271,7 +279,7 @@ function wireMonthPicker(id) {
 // ───────────────────────────── dashboard ─────────────────────────────
 
 function netWorth() {
-  const accountsTotal = state.accounts.filter((a) => !a.is_archived).reduce((sum, a) => sum + (a.type === "debt" ? -a.balance : a.balance), 0);
+  const accountsTotal = state.accounts.filter((a) => !a.is_archived).reduce((sum, a) => sum + (a.type === "debt" ? -accountEffectiveBalance(a) : accountEffectiveBalance(a)), 0);
   const assetsTotal = state.assets.filter((a) => !a.is_archived).reduce((sum, a) => sum + Number(a.current_value || 0), 0);
   return accountsTotal + assetsTotal;
 }
@@ -321,7 +329,7 @@ function renderDashboard() {
 function goalCurrent(g) {
   if (g.linked_account_id) {
     const a = state.accounts.find((a) => a.id === g.linked_account_id);
-    return a ? Number(a.balance) : 0;
+    return a ? accountEffectiveBalance(a) : 0;
   }
   return Number(g.manual_current_amount) || 0;
 }
@@ -565,7 +573,7 @@ function wireAutosave() {
       if (cast === "nullable") value = value || null;
       const ok = await updateRow(table, id, { [field]: value });
       if (ok) {
-        const list = { budget_categories: state.categories, accounts: state.accounts, goals: state.goals, income_sources: state.incomeSources, subscriptions: state.subscriptions, assets: state.assets }[table];
+        const list = { budget_categories: state.categories, accounts: state.accounts, goals: state.goals, income_sources: state.incomeSources, subscriptions: state.subscriptions, assets: state.assets, k401_entries: state.k401Entries }[table];
         const row = list && list.find((r) => r.id === id);
         if (row) row[field] = value;
         toast("Saved");
@@ -587,23 +595,83 @@ function wireAutosave() {
 
 // ───────────────────────────── accounts & allocation tab ─────────────────────────────
 
+function k401DetailRow(a) {
+  const p = state.profile || {};
+  const linked = state.incomeSources.filter((s) => !s.is_archived && s.k401_account_id === a.id);
+  const monthlyContrib = k401MonthlyContribution(a.id);
+  const projected = accountEffectiveBalance(a);
+  const entries = state.k401Entries.filter((e) => e.account_id === a.id).slice(0, 10);
+  const linkedRows = linked.map((s) => {
+    const monthly = k401SourceMonthlyContribution(s, p);
+    const match = k401SourceAnnualMatch(s, p) / 12;
+    return `<div class="muted">${esc(s.name)}: ${fmtMoney(Number(s.deduction_401k || 0))}/paycheck &middot; ≈${fmtMoney(monthly)}/mo total${match > 0 ? ` (incl. ${fmtMoney(match)}/mo employer match)` : ""}</div>`;
+  }).join("") || `<div class="empty-hint">No income sources feed this account yet — set "401k account" in the Income tab's ▸ deduction detail for each paycheck that contributes here.</div>`;
+  const entryRows = entries.map((e) => `<tr>
+    <td><input class="cell" data-table="k401_entries" data-id="${e.id}" data-field="entry_date" type="date" value="${e.entry_date}" /></td>
+    <td><select class="cell" data-table="k401_entries" data-id="${e.id}" data-field="kind">
+      ${Object.entries(K401_ENTRY_KINDS).map(([k, v]) => `<option value="${k}" ${e.kind === k ? "selected" : ""}>${v}</option>`).join("")}
+    </select></td>
+    <td class="num"><input class="cell num-input" data-table="k401_entries" data-id="${e.id}" data-field="amount" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${e.amount}" style="width:100px;" /></td>
+    <td><input class="cell" data-table="k401_entries" data-id="${e.id}" data-field="notes" value="${esc(e.notes || "")}" /></td>
+    <td><button class="icon-btn" data-del-k401entry="${e.id}" title="Delete">&#128465;</button></td>
+  </tr>`).join("");
+  return `<tr class="income-detail"><td></td><td colspan="8">
+    <div style="padding:8px 0;">
+      <div style="display:flex;gap:24px;flex-wrap:wrap;">
+        <div>
+          <label class="muted" style="display:block;">Last statement balance</label>
+          <input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="last_reconciled_balance" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${a.last_reconciled_balance ?? ""}" placeholder="—" style="width:130px;" />
+        </div>
+        <div>
+          <label class="muted" style="display:block;">as of</label>
+          <input class="cell" data-table="accounts" data-id="${a.id}" data-field="last_reconciled_date" type="date" value="${a.last_reconciled_date || ""}" />
+        </div>
+        <div>
+          <label class="muted" style="display:block;">Projected balance today</label>
+          <div style="padding-top:6px;"><strong>${fmtMoney(projected)}</strong> <span class="muted">(≈${fmtMoney(monthlyContrib)}/mo contributions+match, no market return modeled)</span></div>
+        </div>
+      </div>
+      <div style="margin-top:10px;"><label class="muted" style="display:block;">Fed by</label>${linkedRows}</div>
+      <div style="margin-top:12px;">
+        <label class="muted" style="display:block;">Statement entries <span style="font-weight:normal;">(for your own audit trail — hand me a statement and I'll log these, or add them yourself)</span></label>
+        <table style="margin-top:4px;"><thead><tr><th>Date</th><th>Kind</th><th class="num">Amount</th><th>Notes</th><th></th></tr></thead>
+        <tbody>${entryRows || `<tr><td colspan="5" class="empty-hint">No entries logged yet.</td></tr>`}</tbody></table>
+        <button type="button" class="btn secondary" data-add-k401entry="${a.id}" style="margin-top:6px;">+ Log entry</button>
+      </div>
+    </div>
+  </td></tr>`;
+}
+const K401_ENTRY_KINDS = {
+  employee_contribution: "Employee contribution", employer_match: "Employer match",
+  gain_loss: "Gain/loss", fee: "Fee", dividend: "Dividend", other: "Other",
+};
 function renderAccounts() {
   const accs = state.accounts.filter((a) => !a.is_archived);
-  const rows = accs.map((a) => `<tr>
+  const rows = accs.map((a) => {
+    const is401k = a.type === "401k";
+    const expanded = is401k && state.expandedAccounts.has(a.id);
+    const balanceCell = is401k
+      ? `<span title="Last statement balance, projected forward by contributions + match — click ▸ to reconcile">≈ ${fmtMoney(accountEffectiveBalance(a))}</span>`
+      : `<input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="balance" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${a.balance}" />`;
+    return `<tr>
     <td><input class="cell" data-table="accounts" data-id="${a.id}" data-field="name" value="${esc(a.name)}" /></td>
     <td><select class="cell" data-table="accounts" data-id="${a.id}" data-field="type">
-      ${["checking", "savings", "investment", "debt", "other"].map((t) => `<option value="${t}" ${a.type === t ? "selected" : ""}>${t}</option>`).join("")}
+      ${["checking", "savings", "investment", "debt", "401k", "other"].map((t) => `<option value="${t}" ${a.type === t ? "selected" : ""}>${t}</option>`).join("")}
     </select></td>
     <td><input class="cell" data-table="accounts" data-id="${a.id}" data-field="institution" value="${esc(a.institution || "")}" /></td>
-    <td class="num"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="balance" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${a.balance}" /></td>
+    <td class="num">${balanceCell}</td>
     <td class="num"><span style="white-space:nowrap;display:inline-flex;align-items:center;gap:3px;"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_pct" data-cast="number" type="text" inputmode="decimal" step="0.1" value="${a.allocation_pct}" style="width:60px" />%</span></td>
     <td class="num"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_fixed" data-cast="number" type="text" inputmode="decimal" step="0.01" placeholder="—" value="${a.allocation_fixed ?? ""}" /></td>
     <td class="num"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_priority" data-cast="number" type="text" inputmode="decimal" step="1" value="${a.allocation_priority}" style="width:50px" /></td>
     <td style="text-align:center;">${a.is_primary
       ? `<span title="Projections assume expenses are paid from this account">★ Primary</span>`
       : `<button type="button" class="btn secondary" data-set-primary="${a.id}">Set primary</button>`}</td>
-    <td class="row-actions"><button class="icon-btn" data-archive-acc="${a.id}" title="Archive">&#128465;</button></td>
-  </tr>`).join("");
+    <td class="row-actions">
+      ${is401k ? `<button class="icon-btn" data-toggle-acc="${a.id}" title="Reconcile / linked income">${expanded ? "▾" : "▸"}</button>` : ""}
+      <button class="icon-btn" data-archive-acc="${a.id}" title="Archive">&#128465;</button>
+    </td>
+  </tr>${expanded ? k401DetailRow(a) : ""}`;
+  }).join("");
 
   const allocHistory = state.allocations.slice(0, 8).map((al) => `<tr>
     <td>${monthLabel(al.month)}</td><td class="num">${fmtMoney(al.total_allocated)}</td>
@@ -615,7 +683,7 @@ function renderAccounts() {
 
   return `
   <div class="card">
-    <h2>Accounts <small>allocation % splits new cash across accounts; fixed $ fills first, in priority order (lowest first); mark one "Primary" — the Projections tab assumes budgeted expenses are paid from it</small></h2>
+    <h2>Accounts <small>allocation % splits new cash across accounts; fixed $ fills first, in priority order (lowest first); mark one "Primary" — the Projections tab assumes budgeted expenses are paid from it. A 401k account's balance is projected from linked income sources — click ▸ to reconcile against a real statement</small></h2>
     <table><thead><tr><th>Name</th><th>Type</th><th>Institution</th><th class="num">Balance</th><th class="num">Alloc %</th><th class="num">Fixed $ first</th><th class="num">Priority</th><th>Primary</th><th></th></tr></thead>
     <tbody>${rows || `<tr><td colspan="9" class="empty-hint">No accounts yet.</td></tr>`}</tbody></table>
     <button class="btn secondary" id="addAccount" style="margin-top:8px;">+ Add account</button>
@@ -680,6 +748,20 @@ function wireAccounts() {
       const a = state.accounts.find((x) => x.id === id); if (a) a.is_primary = true;
     }
     renderTab();
+  });
+  document.querySelectorAll("[data-toggle-acc]").forEach((b) => b.onclick = () => {
+    const id = b.dataset.toggleAcc;
+    if (state.expandedAccounts.has(id)) state.expandedAccounts.delete(id); else state.expandedAccounts.add(id);
+    renderTab();
+  });
+  document.querySelectorAll("[data-add-k401entry]").forEach((b) => b.onclick = async () => {
+    const accountId = b.dataset.addK401entry;
+    const r = await insertRow("k401_entries", { account_id: accountId, entry_date: todayISO(), kind: "employee_contribution", amount: 0 });
+    if (r) { state.k401Entries.unshift(r); renderTab(); }
+  });
+  document.querySelectorAll("[data-del-k401entry]").forEach((b) => b.onclick = async () => {
+    const id = b.dataset.delK401entry;
+    if (await deleteRow("k401_entries", id)) { state.k401Entries = state.k401Entries.filter((e) => e.id !== id); renderTab(); }
   });
   wireAutosave();
   document.getElementById("previewAllocBtn").onclick = () => {
@@ -992,6 +1074,42 @@ function incomeFicaWages(s) {
 function incomeTaxableWages(s) {
   return incomePerPaymentAmount(s) - incomeDeductionsPerPayment(s);
 }
+// ───────────── 401k account projection helpers ─────────────
+// Per-source monthly 401k contribution + employer match, used to project a linked
+// 401k account's balance forward — contributions/match only, no market return.
+function k401SourceAnnualMatch(s, p) {
+  if (!p || p.employer_match_pct == null || p.employer_match_limit_pct == null) return 0;
+  const perYear = INCOME_FREQUENCIES[s.frequency]?.perYear ?? 1;
+  const annualEmployee = Number(s.deduction_401k || 0) * perYear;
+  const annualGross = incomeAnnualAmount(s);
+  const matchLimitBase = annualGross * Number(p.employer_match_limit_pct) / 100;
+  const matched = Math.min(annualEmployee, matchLimitBase);
+  return matched * Number(p.employer_match_pct) / 100;
+}
+function k401SourceMonthlyContribution(s, p) {
+  const perYear = INCOME_FREQUENCIES[s.frequency]?.perYear ?? 1;
+  const annualEmployee = Number(s.deduction_401k || 0) * perYear;
+  return (annualEmployee + k401SourceAnnualMatch(s, p)) / 12;
+}
+function k401MonthlyContribution(accountId) {
+  const p = state.profile || {};
+  return state.incomeSources.filter((s) => !s.is_archived && s.k401_account_id === accountId)
+    .reduce((sum, s) => sum + k401SourceMonthlyContribution(s, p), 0);
+}
+function monthsBetween(isoDate, to) {
+  if (!isoDate) return 0;
+  return Math.max(0, (to - new Date(isoDate)) / (1000 * 60 * 60 * 24 * 30.44));
+}
+// The "current" value to use for a 401k account anywhere else in the app: its last real
+// statement balance, fast-forwarded by projected contributions+match since that statement
+// (no market growth/loss assumed — that only updates when you log a new reconciliation).
+function accountEffectiveBalance(a) {
+  if (a.type === "401k" && a.last_reconciled_date && a.last_reconciled_balance != null) {
+    const months = monthsBetween(a.last_reconciled_date, new Date());
+    return Number(a.last_reconciled_balance) + k401MonthlyContribution(a.id) * months;
+  }
+  return Number(a.balance) || 0;
+}
 function additionalMedicareThreshold(filingStatus) {
   if (filingStatus === "married_joint") return 250000;
   if (filingStatus === "married_separate") return 125000;
@@ -1276,7 +1394,7 @@ function projectAccountBalances(numMonths) {
   const totalExpensesMonthly = expenseCats.reduce((s, c) => s + (Number(c.planned_amount) || 0), 0);
 
   const balances = {};
-  accounts.forEach((a) => { balances[a.id] = Number(a.balance) || 0; });
+  accounts.forEach((a) => { balances[a.id] = accountEffectiveBalance(a); });
   const startMonth = currentMonth();
   const timeline = [{ ym: startMonth, label: monthLabel(startMonth), balances: { ...balances }, netWorth: computeNetWorthFrom(balances, accounts) }];
 
@@ -1286,6 +1404,10 @@ function projectAccountBalances(numMonths) {
     for (const src of incomeSources) {
       if (!src.deposit_account_id || !(src.deposit_account_id in balances)) continue;
       balances[src.deposit_account_id] += plannedIncomeForMonth(src, ym, ctx).amount;
+    }
+    for (const src of incomeSources) {
+      if (!src.k401_account_id || !(src.k401_account_id in balances)) continue;
+      balances[src.k401_account_id] += k401SourceMonthlyContribution(src, state.profile || {});
     }
     if (primary) {
       balances[primary.id] -= totalExpensesMonthly;
@@ -1441,6 +1563,12 @@ function renderIncomeSources() {
               <span class="muted">%</span>
               <button type="button" class="btn secondary" data-max401k="${s.id}" title="Set to whatever's needed to hit your annual 401k limit">Max</button>
             </div>
+          </div>
+          <div><label class="muted" style="display:block;">401k account</label>
+            <select class="cell" data-table="income_sources" data-id="${s.id}" data-field="k401_account_id" data-cast="nullable">
+              <option value="">—</option>
+              ${state.accounts.filter((a) => !a.is_archived && a.type === "401k").map((a) => `<option value="${a.id}" ${a.id === s.k401_account_id ? "selected" : ""}>${esc(a.name)}</option>`).join("")}
+            </select>
           </div>
           <div><label class="muted" style="display:block;">HSA (this paycheck)</label>
             <div style="display:flex;gap:4px;align-items:center;">
