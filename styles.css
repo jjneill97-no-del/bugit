@@ -150,3 +150,5 @@ button.icon-btn:hover { color: var(--bad); }
 fieldset { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin: 0; }
 legend { font-size: 12px; color: var(--text-dim); padding: 0 4px; }
 .map-row { display: grid; grid-template-columns: 120px 1fr; gap: 8px; align-items: center; margin-bottom: 6px; }
+tr.dragging { opacity: .4; }
+.drag-handle { user-select: none; font-size: 13px; letter-spacing: -2px; }

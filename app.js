@@ -931,6 +931,11 @@ function incomeTaxableWagesAnnual(s) {
 }
 // How much should THIS source's per-paycheck 401k/HSA deduction be to hit the annual
 // limit, net of whatever's already being contributed (from this source or any other)?
+// Income sources are a priority list (drag to reorder — sort_order IS the priority):
+// earlier sources get first claim on the annual limit; a later source's Max only
+// accounts for what higher-priority (earlier) sources already have, never what
+// comes after it, so dragging the bonus below the base and hitting Max on each in
+// order always gives "6% base, then whatever room is left, to the bonus."
 function computeMaxDeductionPerPaycheck(sourceId, deductionField, limitProfileField) {
   const limit = state.profile?.[limitProfileField];
   if (limit == null) return null;
@@ -938,10 +943,26 @@ function computeMaxDeductionPerPaycheck(sourceId, deductionField, limitProfileFi
   const src = rows.find((s) => s.id === sourceId);
   if (!src) return null;
   const perYear = (s) => INCOME_FREQUENCIES[s.frequency]?.perYear ?? 1;
-  const totalAnnual = rows.reduce((sum, r) => sum + Number(r[deductionField] || 0) * perYear(r), 0);
-  const otherAnnual = totalAnnual - Number(src[deductionField] || 0) * perYear(src);
-  const remaining = Math.max(0, Number(limit) - otherAnnual);
+  const higherPriorityAnnual = rows
+    .filter((r) => r.id !== src.id && Number(r.sort_order) < Number(src.sort_order))
+    .reduce((sum, r) => sum + Number(r[deductionField] || 0) * perYear(r), 0);
+  const remaining = Math.max(0, Number(limit) - higherPriorityAnnual);
   return remaining / perYear(src);
+}
+async function reorderIncomeSources(draggedId, targetId) {
+  const rows = state.incomeSources.filter((s) => !s.is_archived).sort((a, b) => Number(a.sort_order) - Number(b.sort_order));
+  const fromIdx = rows.findIndex((r) => r.id === draggedId);
+  const toIdx = rows.findIndex((r) => r.id === targetId);
+  if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return;
+  const [moved] = rows.splice(fromIdx, 1);
+  rows.splice(toIdx, 0, moved);
+  for (let i = 0; i < rows.length; i++) {
+    if (Number(rows[i].sort_order) !== i) {
+      rows[i].sort_order = i;
+      await updateRow("income_sources", rows[i].id, { sort_order: i });
+    }
+  }
+  renderTab();
 }
 // Aggregate tax context shared by Income Sources summary and Budget's timing-aware sync —
 // computed once from the full income source list + profile so every per-source net
@@ -1032,7 +1053,7 @@ function categoryPlannedForMonth(c, ym, ctx) {
   return { amount: Number(c.planned_amount) || 0, approx: false };
 }
 function renderIncomeSources() {
-  const rows = state.incomeSources.filter((s) => !s.is_archived);
+  const rows = state.incomeSources.filter((s) => !s.is_archived).sort((a, b) => Number(a.sort_order) - Number(b.sort_order));
   const total = rows.reduce((s, r) => s + incomeAnnualAmount(r), 0);
   const earned = rows.filter((r) => INCOME_TREATMENTS[r.treatment]?.earned).reduce((s, r) => s + incomeAnnualAmount(r), 0);
   const seTax = rows.filter((r) => INCOME_TREATMENTS[r.treatment]?.seTax).reduce((s, r) => s + incomeAnnualAmount(r), 0);
@@ -1069,6 +1090,7 @@ function renderIncomeSources() {
     const { net, wPct, ssThis, medThis, fedThis, stateThis } = incomeNetPerPayment(s, ctx);
     const detailRow = expanded ? `<tr class="income-detail">
       <td></td>
+      <td></td>
       <td colspan="7">
         <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end;padding:6px 0;">
           <div><label class="muted" style="display:block;">401k (this paycheck)</label>
@@ -1092,7 +1114,8 @@ function renderIncomeSources() {
         <div class="muted">Net this paycheck: <strong>${fmtMoney(net)}</strong>${isW2 ? "" : " (pre-tax deductions only — no payroll tax estimate for this treatment)"}</div>
       </td>
     </tr>` : "";
-    return `<tr>
+    return `<tr data-row-id="${s.id}" class="draggable-row">
+    <td class="drag-handle" draggable="true" data-drag-handle="${s.id}" title="Drag to reorder priority" style="cursor:grab;text-align:center;color:var(--text-dim);">&#8942;&#8942;</td>
     <td><input class="cell" data-table="income_sources" data-id="${s.id}" data-field="name" value="${esc(s.name)}" /></td>
     <td class="num"><input class="cell num-input" data-table="income_sources" data-id="${s.id}" data-field="amount" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${s.amount}" style="min-width:100px;" /></td>
     <td><select class="cell" data-table="income_sources" data-id="${s.id}" data-field="frequency">${Object.entries(INCOME_FREQUENCIES).map(([v, m]) => `<option value="${v}" ${v === s.frequency ? "selected" : ""}>${m.label}</option>`).join("")}</select></td>
@@ -1108,10 +1131,10 @@ function renderIncomeSources() {
   }).join("");
   return `
   <div class="card">
-    <h2>Income sources <small>amount is GROSS annual total — per-payment is calculated from frequency; click ▸ to log 401k/HSA/other deductions per paycheck</small></h2>
+    <h2>Income sources <small>amount is GROSS annual total — per-payment is calculated from frequency; drag &#8942;&#8942; to set priority (earlier = first claim on 401k/HSA limits via Max); click ▸ to log 401k/HSA/other deductions per paycheck</small></h2>
     <div style="overflow-x:auto;">
-    <table style="min-width:980px;"><thead><tr><th style="min-width:180px;">Source</th><th class="num" style="min-width:100px;">Annual amount</th><th style="min-width:140px;">Frequency</th><th style="min-width:140px;">Next payment</th><th style="min-width:150px;">Pay type</th><th style="min-width:160px;">Tax treatment</th><th class="num" style="min-width:90px;">≈ Per payment</th><th></th></tr></thead>
-    <tbody>${tr || `<tr><td colspan="8" class="empty-hint">No income sources yet.</td></tr>`}</tbody></table>
+    <table style="min-width:1020px;"><thead><tr><th style="width:28px;" title="Drag to reorder priority">Pri.</th><th style="min-width:180px;">Source</th><th class="num" style="min-width:100px;">Annual amount</th><th style="min-width:140px;">Frequency</th><th style="min-width:140px;">Next payment</th><th style="min-width:150px;">Pay type</th><th style="min-width:160px;">Tax treatment</th><th class="num" style="min-width:90px;">≈ Per payment</th><th></th></tr></thead>
+    <tbody>${tr || `<tr><td colspan="9" class="empty-hint">No income sources yet.</td></tr>`}</tbody></table>
     </div>
     <button class="btn secondary" id="addIncomeSource" style="margin-top:8px;">+ Add income source</button>
     <div class="grid-3" style="margin-top:14px;">
@@ -1149,6 +1172,26 @@ function renderIncomeSources() {
 }
 function wireIncomeSources() {
   wireAutosave();
+  let draggedId = null;
+  document.querySelectorAll("[data-drag-handle]").forEach((handle) => {
+    handle.ondragstart = (e) => {
+      draggedId = handle.dataset.dragHandle;
+      e.dataTransfer.effectAllowed = "move";
+      try { e.dataTransfer.setData("text/plain", draggedId); } catch {}
+      handle.closest("tr")?.classList.add("dragging");
+    };
+    handle.ondragend = () => { handle.closest("tr")?.classList.remove("dragging"); draggedId = null; };
+  });
+  document.querySelectorAll("tr[data-row-id]").forEach((row) => {
+    row.ondragover = (e) => { e.preventDefault(); e.dataTransfer.dropEffect = "move"; };
+    row.ondrop = async (e) => {
+      e.preventDefault();
+      const targetId = row.dataset.rowId;
+      if (!draggedId || draggedId === targetId) return;
+      await reorderIncomeSources(draggedId, targetId);
+      draggedId = null;
+    };
+  });
   document.getElementById("addIncomeSource").onclick = async () => {
     const r = await insertRow("income_sources", { name: "New income source", amount: 0, treatment: "w2", pay_type: "regular", frequency: "annual", sort_order: state.incomeSources.length });
     if (r) { state.incomeSources.push(r); renderTab(); }
