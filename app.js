@@ -189,7 +189,7 @@ function render() {
       ${tabBtn("income", "Income")}
       ${tabBtn("taxes", "Taxes")}
       ${tabBtn("budget", "Budget")}
-      ${tabBtn("subscriptions", "Subscriptions")}
+      ${tabBtn("subscriptions", "Expenses")}
       ${tabBtn("accounts", "Accounts & Allocation")}
       ${tabBtn("assets", "Assets")}
       ${tabBtn("reconcile", "Reconcile")}
@@ -2026,6 +2026,36 @@ function detectSubscriptionCandidates() {
   return candidates;
 }
 function renderSubscriptions() {
+  const ym = state.month;
+  const taxCtx = buildIncomeTaxCtx();
+  const expenseCats = state.categories.filter((c) => !c.is_archived && c.kind === "expense");
+  const essentialCats = expenseCats.filter((c) => c.is_necessity === true);
+  const optionalCats = expenseCats.filter((c) => c.is_necessity === false);
+  const sumForMonth = (list) => list.reduce((acc, c) => {
+    acc.planned += categoryPlannedForMonth(c, ym, taxCtx).amount;
+    acc.actual += -categoryActual(c.id, ym);
+    return acc;
+  }, { planned: 0, actual: 0 });
+  const essentialSum = sumForMonth(essentialCats);
+  const optionalSum = sumForMonth(optionalCats);
+  const essentialVariance = essentialSum.planned - essentialSum.actual;
+  const optionalVariance = optionalSum.planned - optionalSum.actual;
+
+  const optionalIds = new Set(optionalCats.map((c) => c.id));
+  const optionalTxns = state.transactions.filter((t) => t.month === ym && optionalIds.has(t.category_id));
+  const vendorGroups = {};
+  for (const t of optionalTxns) {
+    const key = normalizeVendor(t.description) || "other";
+    const g = (vendorGroups[key] ??= { label: key.replace(/\b\w/g, (ch) => ch.toUpperCase()), total: 0, count: 0 });
+    g.total += -t.amount;
+    g.count += 1;
+  }
+  const vendorRows = Object.values(vendorGroups).sort((a, b) => b.total - a.total).map((v) => `<tr>
+    <td>${esc(v.label)}</td>
+    <td class="muted">${v.count}x</td>
+    <td class="num ${v.total >= 0 ? "" : "good"}">${fmtMoney(v.total)}</td>
+  </tr>`).join("");
+
   const subs = state.subscriptions.filter((s) => !s.is_archived);
   const active = subs.filter((s) => s.status === "active");
   const totalMonthly = active.reduce((sum, s) => sum + subMonthlyEquiv(s), 0);
@@ -2064,6 +2094,25 @@ function renderSubscriptions() {
     <td><button class="btn secondary" data-add-candidate="${i}">+ Add</button></td>
   </tr>`).join("");
   return `
+  <div class="card">
+    <div class="toolbar"><h2>Expenses — ${monthLabel(ym)}</h2>${monthPickerHTML("exp")}</div>
+    <p class="muted" style="margin-top:-4px;">Essential vs. optional breakdown uses whatever's tagged Essential/Optional on the Budget tab. Vendor totals below come from your reconciled transactions for this month — import that month's data on Reconcile first to see real numbers here.</p>
+  </div>
+  <div class="grid-3">
+    <div class="card"><div class="stat"><div class="label">Essential — Planned</div><div class="value">${fmtMoney(essentialSum.planned)}</div></div></div>
+    <div class="card"><div class="stat"><div class="label">Essential — Actual</div><div class="value">${fmtMoney(essentialSum.actual)}</div></div></div>
+    <div class="card"><div class="stat"><div class="label">Essential — Variance</div><div class="value ${essentialVariance >= 0 ? "good" : "bad"}">${fmtMoney(essentialVariance)}</div></div></div>
+  </div>
+  <div class="grid-3">
+    <div class="card"><div class="stat"><div class="label">Other Expenses — Planned</div><div class="value">${fmtMoney(optionalSum.planned)}</div></div></div>
+    <div class="card"><div class="stat"><div class="label">Other Expenses — Actual</div><div class="value">${fmtMoney(optionalSum.actual)}</div></div></div>
+    <div class="card"><div class="stat"><div class="label">Other Expenses — Variance</div><div class="value ${optionalVariance >= 0 ? "good" : "bad"}">${fmtMoney(optionalVariance)}</div></div></div>
+  </div>
+  <div class="card">
+    <h2>What's in "Other Expenses" this month <small>grouped by merchant, from your actual imported transactions</small></h2>
+    <table><thead><tr><th>Vendor</th><th>Count</th><th class="num">Spent</th></tr></thead>
+    <tbody>${vendorRows || `<tr><td colspan="3" class="empty-hint">No optional-expense transactions imported for ${monthLabel(ym)} yet.</td></tr>`}</tbody></table>
+  </div>
   <div class="grid-3">
     <div class="card"><div class="stat"><div class="label">Active subscriptions</div><div class="value">${active.length}</div></div></div>
     <div class="card"><div class="stat"><div class="label">Monthly cost</div><div class="value">${fmtMoney(totalMonthly)}</div></div></div>
@@ -2082,6 +2131,7 @@ function renderSubscriptions() {
   </div>`;
 }
 function wireSubscriptions() {
+  wireMonthPicker("exp");
   document.getElementById("addSub").onclick = async () => {
     const r = await insertRow("subscriptions", { name: "New subscription", amount: 0, frequency: "monthly", sort_order: state.subscriptions.length });
     if (r) { state.subscriptions.push(r); renderTab(); }
