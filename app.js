@@ -1760,6 +1760,24 @@ function plannedIncomeForMonth(s, ym, ctx) {
   }
   return { amount: occ * net, approx: false };
 }
+// Same month-timing logic as plannedIncomeForMonth, but broken out into gross pay,
+// each deduction, payroll withholding, and net — for the Visuals tab's Sankey. Only
+// W2 sources have real ssThis/medThis/fedThis/stateThis (see incomeNetPerPayment),
+// so a K1/self-employment/dividend source's gross naturally equals its net here
+// (nothing withholds those — see Taxes tab for what's still owed on them).
+function plannedIncomeBreakdownForMonth(s, ym, ctx) {
+  const occ = incomeOccurrencesInMonth(s, ym);
+  const per = incomeNetPerPayment(s, ctx);
+  const factor = occ === null ? (INCOME_FREQUENCIES[s.frequency]?.perYear ?? 1) / 12 : occ;
+  return {
+    approx: occ === null,
+    gross: incomePerPaymentAmount(s) * factor,
+    ded401k: Number(s.deduction_401k || 0) * factor,
+    dedOther: (Number(s.deduction_hsa || 0) + Number(s.deduction_other || 0)) * factor,
+    withheld: (per.ssThis + per.medThis + per.fedThis + per.stateThis) * factor,
+    net: per.net * factor,
+  };
+}
 function categoryMonthOverride(categoryId, ym) {
   return state.budgetMonthOverrides.find((o) => o.category_id === categoryId && o.month === ym) || null;
 }
@@ -2449,8 +2467,36 @@ function renderVisuals() {
     return c.kind === "expense" ? -actualRaw : actualRaw;
   };
 
-  const incomeFlows = incomeCats.map((c) => ({ id: `inc_${c.id}`, label: c.name, value: Math.max(0, amountFor(c)) })).filter((f) => f.value > 0.004);
-  const totalIncome = incomeFlows.reduce((s, f) => s + f.value, 0);
+  // Planned mode can trace each linked income source back to its gross pay and show
+  // where 401k/HSA deductions and payroll withholding actually go — actual mode can't
+  // (a bank deposit is already net; nothing withholds money that never hit the bank).
+  let incomeNodes, incomeLinks, totalIncome, ded401kTotal = 0, dedOtherTotal = 0, withheldTotal = 0;
+  if (mode === "planned") {
+    incomeNodes = []; incomeLinks = []; totalIncome = 0;
+    for (const c of incomeCats) {
+      const src = c.linked_income_source_id ? state.incomeSources.find((s) => s.id === c.linked_income_source_id && !s.is_archived) : null;
+      if (src) {
+        const b = plannedIncomeBreakdownForMonth(src, ym, taxCtx);
+        if (b.gross <= 0.004) continue;
+        incomeNodes.push({ id: `inc_${c.id}`, label: c.name, column: 0 });
+        if (b.ded401k > 0.004) { incomeLinks.push({ source: `inc_${c.id}`, target: "ded401k", value: b.ded401k }); ded401kTotal += b.ded401k; }
+        if (b.dedOther > 0.004) { incomeLinks.push({ source: `inc_${c.id}`, target: "dedother", value: b.dedOther }); dedOtherTotal += b.dedOther; }
+        if (b.withheld > 0.004) { incomeLinks.push({ source: `inc_${c.id}`, target: "withheld", value: b.withheld }); withheldTotal += b.withheld; }
+        if (b.net > 0.004) { incomeLinks.push({ source: `inc_${c.id}`, target: "total", value: b.net }); totalIncome += b.net; }
+      } else {
+        const v = Math.max(0, amountFor(c));
+        if (v <= 0.004) continue;
+        incomeNodes.push({ id: `inc_${c.id}`, label: c.name, column: 0 });
+        incomeLinks.push({ source: `inc_${c.id}`, target: "total", value: v });
+        totalIncome += v;
+      }
+    }
+  } else {
+    const incomeFlows = incomeCats.map((c) => ({ id: `inc_${c.id}`, label: c.name, value: Math.max(0, amountFor(c)) })).filter((f) => f.value > 0.004);
+    incomeNodes = incomeFlows.map((f) => ({ id: f.id, label: f.label, column: 0 }));
+    incomeLinks = incomeFlows.map((f) => ({ source: f.id, target: "total", value: f.value }));
+    totalIncome = incomeFlows.reduce((s, f) => s + f.value, 0);
+  }
   const essentialTotal = essentialCats.reduce((s, c) => s + Math.max(0, amountFor(c)), 0);
   const optionalTotal = optionalCats.reduce((s, c) => s + Math.max(0, amountFor(c)), 0);
   const leftover = Math.max(0, totalIncome - essentialTotal - optionalTotal);
@@ -2459,8 +2505,11 @@ function renderVisuals() {
   const unallocated = Math.max(0, leftover - allocated);
 
   const nodeDefs = [
-    ...incomeFlows.map((f) => ({ id: f.id, label: f.label, column: 0 })),
-    { id: "total", label: "Total income", column: 1 },
+    ...incomeNodes,
+    ...(ded401kTotal > 0.004 ? [{ id: "ded401k", label: "401k contributions", column: 1 }] : []),
+    ...(dedOtherTotal > 0.004 ? [{ id: "dedother", label: "HSA / other deductions", column: 1 }] : []),
+    ...(withheldTotal > 0.004 ? [{ id: "withheld", label: "Taxes withheld", column: 1 }] : []),
+    { id: "total", label: mode === "planned" ? "Take-home pay" : "Total income", column: 1 },
     { id: "essential", label: "Essential expenses", column: 2 },
     { id: "optional", label: "Other expenses", column: 2 },
     { id: "leftover", label: "Leftover to allocate", column: 2 },
@@ -2468,14 +2517,14 @@ function renderVisuals() {
     ...(unallocated > 0.5 ? [{ id: "unalloc", label: "Unallocated", column: 3 }] : []),
   ];
   const linkDefs = [
-    ...incomeFlows.map((f) => ({ source: f.id, target: "total", value: f.value })),
+    ...incomeLinks,
     { source: "total", target: "essential", value: essentialTotal },
     { source: "total", target: "optional", value: optionalTotal },
     { source: "total", target: "leftover", value: leftover },
     ...Object.entries(breakdown).map(([accId, amt]) => ({ source: "leftover", target: `acc_${accId}`, value: amt })),
     ...(unallocated > 0.5 ? [{ source: "leftover", target: "unalloc", value: unallocated }] : []),
   ];
-  const hasData = totalIncome > 0.004;
+  const hasData = totalIncome > 0.004 || ded401kTotal > 0.004 || withheldTotal > 0.004;
 
   return `
   <div class="card">
@@ -2485,11 +2534,21 @@ function renderVisuals() {
       <button class="btn ${mode === "planned" ? "" : "secondary"}" id="visModePlanned">Planned (zero-based)</button>
     </div>
     <p class="muted" style="margin-top:8px;">${mode === "planned"
-      ? "This month's budgeted plan — income minus budgeted expenses, split across accounts by your allocation rules on Accounts &amp; Allocation."
-      : "This month's real transactions — import them on Reconcile first to see real numbers here."}</p>
+      ? "This month's budgeted plan, traced from gross pay through 401k/HSA deductions and payroll withholding down to take-home, expenses, and the leftover split across accounts by your allocation rules on Accounts &amp; Allocation. K-1/self-employment/dividend income has nothing withheld here by design — see Taxes for what's still owed on those."
+      : "This month's real transactions — import them on Reconcile first to see real numbers here. A bank deposit is already net, so gross pay and withholding can't be shown in this mode."}</p>
   </div>
   <div class="card">
     ${hasData ? sankeySVG(nodeDefs, linkDefs, { width: 900, height: 480 }) : `<div class="empty-hint">No ${mode === "planned" ? "planned budget" : "reconciled transactions"} for ${monthLabel(ym)} yet.</div>`}
+  </div>
+  <div class="card">
+    <h2>Suggested leftover allocation</h2>
+    ${leftover > 0.004 ? `
+    <table><thead><tr><th>Account</th><th class="num">Receives</th></tr></thead><tbody>
+      ${Object.entries(breakdown).map(([accId, amt]) => `<tr><td>${esc((state.accounts.find((a) => a.id === accId) || {}).name || "Account")}</td><td class="num">${fmtMoney(amt)}</td></tr>`).join("")}
+      ${unallocated > 0.5 ? `<tr><td>Unallocated <small class="muted">(no account has an allocation rule for this)</small></td><td class="num">${fmtMoney(unallocated)}</td></tr>` : ""}
+    </tbody></table>
+    <p class="muted" style="margin-top:8px;">Based on each account's Alloc % / Fixed $ / Priority rules on Accounts &amp; Allocation — go there to actually apply it.</p>
+    ` : `<p class="empty-hint">No leftover this month.</p>`}
   </div>`;
 }
 function wireVisuals() {
