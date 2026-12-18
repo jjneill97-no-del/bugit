@@ -1444,6 +1444,33 @@ function computeSelfEmploymentTax(rows, ctx) {
   const surtax = 0.009 * (Math.max(0, combinedMedicareWages - ctx.medThreshold) - Math.max(0, Number(ctx.ficaWagesAnnual) - ctx.medThreshold));
   return { seGross, netEarnings, socialSecurityTax, medicareTax, surtax, total: socialSecurityTax + medicareTax + surtax };
 }
+// How much of a single lump payment (not already withheld anywhere) should be set
+// aside for taxes, based on that income source's own treatment. W2 income is excluded
+// on purpose — it's already withheld through payroll; see the bonus-gap callout above
+// instead. SE tax and qualified-dividend tax are computed incrementally (with vs.
+// without this lump) so bracket thresholds and the SS wage base cap are respected;
+// ordinary income otherwise uses the flat current marginal rate as an estimate.
+function lumpSumSetAside(source, amount, ctx, profile) {
+  const rows = state.incomeSources.filter((s) => !s.is_archived);
+  const stateRatePct = Number(profile.state_withholding_pct) || 0;
+  if (source.treatment === "self_employment" || source.treatment === "k1_active") {
+    const before = computeSelfEmploymentTax(rows, ctx).total;
+    const synthetic = { treatment: source.treatment, amount, frequency: "annual" };
+    const after = computeSelfEmploymentTax([...rows, synthetic], ctx).total;
+    const seTax = Math.max(0, after - before);
+    const ordinaryTax = amount * (ctx.marginalFedPct + stateRatePct) / 100;
+    return { setAside: seTax + ordinaryTax, seTax, ordinaryTax, rateLabel: `self-employment tax + ${(ctx.marginalFedPct + stateRatePct).toFixed(1)}% marginal income tax` };
+  }
+  if (source.treatment === "c_corp_dividend") {
+    const divGrossBefore = rows.filter((r) => r.treatment === "c_corp_dividend").reduce((s, r) => s + incomeAnnualAmount(r), 0);
+    const before = computeQualifiedDividendTax(ctx.federalTaxableIncome, divGrossBefore, profile.filing_status).tax;
+    const after = computeQualifiedDividendTax(ctx.federalTaxableIncome, divGrossBefore + amount, profile.filing_status).tax;
+    const divTax = Math.max(0, after - before);
+    return { setAside: divTax, divTax, rateLabel: "qualified dividend rate (federal only)" };
+  }
+  const ordinaryTax = amount * (ctx.marginalFedPct + stateRatePct) / 100;
+  return { setAside: ordinaryTax, ordinaryTax, rateLabel: `${(ctx.marginalFedPct + stateRatePct).toFixed(1)}% marginal income tax (federal + state)` };
+}
 function renderTaxes() {
   const rows = state.incomeSources.filter((s) => !s.is_archived);
   const p = state.profile || {};
@@ -1547,10 +1574,57 @@ function renderTaxes() {
     </div>
     <p class="muted" style="margin-top:8px;">2025 brackets: 0% up to $48,350 (single) / $96,700 (MFJ) taxable income, 15% up to $533,400 / $600,050, 20% above — approximate, verify at irs.gov.</p>
     ` : `<p class="empty-hint">No C-corp dividend income sources.</p>`}
+  </div>
+
+  <div class="card">
+    <h2>Lump-sum tax set-aside <small>for a one-off or quarterly payment with nothing withheld — K-1, self-employment, dividends, interest, rental, etc.</small></h2>
+    <div style="display:flex;gap:10px;align-items:end;flex-wrap:wrap;">
+      <div><label class="muted">Income source</label><br/>
+        <select id="lumpSource" style="min-width:220px;">
+          ${rows.filter((s) => s.treatment !== "w2").map((s) => `<option value="${s.id}">${esc(s.name)} (${esc(INCOME_TREATMENTS[s.treatment]?.label || s.treatment)})</option>`).join("") || `<option value="">(no eligible income sources)</option>`}
+        </select>
+      </div>
+      <div><label class="muted">Payment amount received</label><br/><input type="text" inputmode="decimal" id="lumpAmount" placeholder="0.00" style="width:140px;" /></div>
+      <button class="btn secondary" id="lumpCalcBtn">Calculate</button>
+    </div>
+    <div id="lumpResult" style="margin-top:12px;"></div>
   </div>`;
 }
 function wireTaxes() {
-  // Purely computed from Income Sources + Profile — nothing on this page to wire up.
+  const eligibleSources = state.incomeSources.filter((s) => !s.is_archived && s.treatment !== "w2");
+  const calcBtn = document.getElementById("lumpCalcBtn");
+  if (!calcBtn) return;
+  calcBtn.onclick = () => {
+    const source = eligibleSources.find((s) => s.id === document.getElementById("lumpSource").value);
+    const amount = parseFloat(document.getElementById("lumpAmount").value) || 0;
+    const resultEl = document.getElementById("lumpResult");
+    if (!source || amount <= 0) { resultEl.innerHTML = `<p class="muted">Pick an income source and enter a payment amount greater than 0.</p>`; return; }
+    const ctx = buildIncomeTaxCtx();
+    const result = lumpSumSetAside(source, amount, ctx, state.profile || {});
+    const keep = amount - result.setAside;
+    resultEl.innerHTML = `
+      <div class="grid-3">
+        <div class="stat"><div class="label">Set aside for taxes</div><div class="value" style="color:var(--bad)">${fmtMoney(result.setAside)}</div><div class="muted">${result.rateLabel}</div></div>
+        <div class="stat"><div class="label">Free to save/invest</div><div class="value" style="color:var(--good)">${fmtMoney(keep)}</div></div>
+        <div class="stat"><div class="label">% to taxes</div><div class="value">${((result.setAside / amount) * 100).toFixed(1)}%</div></div>
+      </div>
+      <div style="display:flex;gap:10px;align-items:end;flex-wrap:wrap;margin-top:12px;">
+        <div><label class="muted">Send tax portion to</label><br/>
+          <select id="lumpTargetAcc" style="min-width:180px;">
+            <option value="">(choose account)</option>
+            ${state.accounts.filter((a) => !a.is_archived).map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("")}
+          </select>
+        </div>
+        <button class="btn" id="lumpApplyBtn">Record ${fmtMoney(result.setAside)} as allocated</button>
+      </div>
+      <p class="muted" style="margin-top:8px;">Run the remaining ${fmtMoney(keep)} through "Allocate leftover cash" on Accounts &amp; Allocation to split it per your normal rules.</p>`;
+    document.getElementById("lumpApplyBtn").onclick = async () => {
+      const accId = document.getElementById("lumpTargetAcc").value;
+      if (!accId) { toast("Choose an account first.", true); return; }
+      await applyAllocationRun(result.setAside, state.month, { [accId]: result.setAside });
+      renderTab();
+    };
+  };
 }
 
 // ───────────────────────────── projections tab ─────────────────────────────
