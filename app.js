@@ -195,6 +195,7 @@ function render() {
       ${tabBtn("reconcile", "Reconcile")}
       ${tabBtn("goals", "Goals")}
       ${tabBtn("projections", "Projections")}
+      ${tabBtn("visuals", "Visuals")}
       ${tabBtn("profile", "Profile")}
     </nav>
     <div id="tabContent"></div>
@@ -238,6 +239,7 @@ function renderTab() {
   else if (state.tab === "assets") { c.innerHTML = renderAssets(); wireAssets(); }
   else if (state.tab === "goals") { c.innerHTML = renderGoals(); wireGoals(); }
   else if (state.tab === "projections") { c.innerHTML = renderProjections(); wireProjections(); }
+  else if (state.tab === "visuals") { c.innerHTML = renderVisuals(); wireVisuals(); }
   else if (state.tab === "profile") { c.innerHTML = renderProfile(); wireProfile(); }
 }
 
@@ -2248,6 +2250,148 @@ function wireAssets() {
       options: { plugins: { legend: { position: "bottom", labels: { color: fgColor() } } } },
     });
   }
+}
+
+// ───────────────────────────── visuals tab (Sankey cash flow) ─────────────────────────────
+
+// Hand-rolled Sankey renderer (no chart library has one built in): nodeDefs are
+// {id, label, column}, linkDefs are {source, target, value}. One global px/$
+// scale is used everywhere so a ribbon's width stays consistent end to end.
+function sankeySVG(nodeDefs, linkDefs, opts = {}) {
+  const width = opts.width || 900;
+  const height = opts.height || 460;
+  const nodeW = 16;
+  const nodePad = 12;
+  const margin = 14;
+  const colIds = [...new Set(nodeDefs.map((n) => n.column))].sort((a, b) => a - b);
+  const colX = {};
+  colIds.forEach((c, i) => { colX[c] = margin + (i * (width - margin * 2 - nodeW)) / Math.max(1, colIds.length - 1); });
+
+  const nodes = nodeDefs.map((n) => ({ ...n, inVal: 0, outVal: 0 }));
+  const byId = Object.fromEntries(nodes.map((n) => [n.id, n]));
+  const links = linkDefs.filter((l) => l.value > 0.004 && byId[l.source] && byId[l.target]);
+  for (const l of links) { byId[l.source].outVal += l.value; byId[l.target].inVal += l.value; }
+  for (const n of nodes) n.value = Math.max(n.inVal, n.outVal);
+  const liveNodes = nodes.filter((n) => n.value > 0.004);
+  const liveSet = new Set(liveNodes);
+
+  const byCol = {};
+  for (const n of liveNodes) (byCol[n.column] ??= []).push(n);
+
+  const usableH = height - margin * 2;
+  let scale = Infinity;
+  for (const list of Object.values(byCol)) {
+    const total = list.reduce((s, n) => s + n.value, 0);
+    const gaps = (list.length - 1) * nodePad;
+    if (total > 0) scale = Math.min(scale, (usableH - gaps) / total);
+  }
+  if (!isFinite(scale) || scale <= 0) scale = 1;
+
+  for (const [col, list] of Object.entries(byCol)) {
+    const total = list.reduce((s, n) => s + n.value, 0);
+    const totalH = total * scale + (list.length - 1) * nodePad;
+    let y = margin + (usableH - totalH) / 2;
+    for (const n of list) {
+      n.x = colX[col]; n.y = y; n.h = Math.max(2, n.value * scale);
+      n.outCursor = y; n.inCursor = y;
+      y += n.h + nodePad;
+    }
+  }
+
+  const colors = palette(8);
+  const colorMap = {}; let colorI = 0;
+  const colorFor = (id) => (colorMap[id] ??= colors[colorI++ % colors.length]);
+
+  const lastCol = colIds[colIds.length - 1];
+  const haloStyle = "paint-order:stroke;stroke:var(--surface);stroke-width:3px;stroke-linejoin:round;";
+  const nodeMarkup = liveNodes.map((n) => {
+    const isLast = n.column === lastCol;
+    const tx = isLast ? n.x - 8 : n.x + nodeW + 8;
+    const anchor = isLast ? "end" : "start";
+    return `
+    <rect x="${n.x}" y="${n.y}" width="${nodeW}" height="${n.h}" rx="3" fill="${colorFor(n.id)}" />
+    <text x="${tx}" y="${n.y + n.h / 2 - 5}" font-size="12" fill="var(--text)" text-anchor="${anchor}" style="${haloStyle}">${esc(n.label)}</text>
+    <text x="${tx}" y="${n.y + n.h / 2 + 11}" font-size="11" fill="var(--text-dim)" text-anchor="${anchor}" style="${haloStyle}">${fmtMoney(n.value)}</text>`;
+  }).join("");
+
+  const linkMarkup = links.map((l) => {
+    const s = byId[l.source], t = byId[l.target];
+    if (!liveSet.has(s) || !liveSet.has(t)) return "";
+    const h = l.value * scale;
+    const sx = s.x + nodeW, sy0 = s.outCursor, sy1 = sy0 + h;
+    const tx = t.x, ty0 = t.inCursor, ty1 = ty0 + h;
+    s.outCursor += h; t.inCursor += h;
+    const midX = (sx + tx) / 2;
+    const d = `M${sx},${sy0} C${midX},${sy0} ${midX},${ty0} ${tx},${ty0} L${tx},${ty1} C${midX},${ty1} ${midX},${sy1} ${sx},${sy1} Z`;
+    return `<path d="${d}" fill="${colorFor(l.source)}" fill-opacity="0.32" />`;
+  }).join("");
+
+  return `<svg viewBox="0 0 ${width} ${height}" width="100%" height="${height}" style="max-width:100%;">${linkMarkup}${nodeMarkup}</svg>`;
+}
+
+function renderVisuals() {
+  const ym = state.month;
+  const mode = state.visualsMode || "actual";
+  const taxCtx = buildIncomeTaxCtx();
+  const incomeCats = state.categories.filter((c) => !c.is_archived && c.kind === "income");
+  const essentialCats = state.categories.filter((c) => !c.is_archived && c.kind === "expense" && c.is_necessity === true);
+  // Anything not explicitly marked Essential (including never-tagged categories) is swept
+  // into "Other expenses" here — the diagram only has room for a simple 3-way split.
+  const optionalCats = state.categories.filter((c) => !c.is_archived && c.kind === "expense" && c.is_necessity !== true);
+
+  const amountFor = (c) => {
+    if (mode === "planned") return categoryPlannedForMonth(c, ym, taxCtx).amount;
+    const actualRaw = categoryActual(c.id, ym);
+    return c.kind === "expense" ? -actualRaw : actualRaw;
+  };
+
+  const incomeFlows = incomeCats.map((c) => ({ id: `inc_${c.id}`, label: c.name, value: Math.max(0, amountFor(c)) })).filter((f) => f.value > 0.004);
+  const totalIncome = incomeFlows.reduce((s, f) => s + f.value, 0);
+  const essentialTotal = essentialCats.reduce((s, c) => s + Math.max(0, amountFor(c)), 0);
+  const optionalTotal = optionalCats.reduce((s, c) => s + Math.max(0, amountFor(c)), 0);
+  const leftover = Math.max(0, totalIncome - essentialTotal - optionalTotal);
+  const { breakdown } = computeAllocation(leftover);
+  const allocated = Object.values(breakdown).reduce((s, v) => s + v, 0);
+  const unallocated = Math.max(0, leftover - allocated);
+
+  const nodeDefs = [
+    ...incomeFlows.map((f) => ({ id: f.id, label: f.label, column: 0 })),
+    { id: "total", label: "Total income", column: 1 },
+    { id: "essential", label: "Essential expenses", column: 2 },
+    { id: "optional", label: "Other expenses", column: 2 },
+    { id: "leftover", label: "Leftover to allocate", column: 2 },
+    ...Object.keys(breakdown).map((accId) => ({ id: `acc_${accId}`, label: (state.accounts.find((a) => a.id === accId) || {}).name || "Account", column: 3 })),
+    ...(unallocated > 0.5 ? [{ id: "unalloc", label: "Unallocated", column: 3 }] : []),
+  ];
+  const linkDefs = [
+    ...incomeFlows.map((f) => ({ source: f.id, target: "total", value: f.value })),
+    { source: "total", target: "essential", value: essentialTotal },
+    { source: "total", target: "optional", value: optionalTotal },
+    { source: "total", target: "leftover", value: leftover },
+    ...Object.entries(breakdown).map(([accId, amt]) => ({ source: "leftover", target: `acc_${accId}`, value: amt })),
+    ...(unallocated > 0.5 ? [{ source: "leftover", target: "unalloc", value: unallocated }] : []),
+  ];
+  const hasData = totalIncome > 0.004;
+
+  return `
+  <div class="card">
+    <div class="toolbar"><h2>Cash flow — ${monthLabel(ym)}</h2>${monthPickerHTML("vis")}</div>
+    <div style="display:flex;gap:8px;margin-top:4px;">
+      <button class="btn ${mode === "actual" ? "" : "secondary"}" id="visModeActual">Actual</button>
+      <button class="btn ${mode === "planned" ? "" : "secondary"}" id="visModePlanned">Planned (zero-based)</button>
+    </div>
+    <p class="muted" style="margin-top:8px;">${mode === "planned"
+      ? "This month's budgeted plan — income minus budgeted expenses, split across accounts by your allocation rules on Accounts &amp; Allocation."
+      : "This month's real transactions — import them on Reconcile first to see real numbers here."}</p>
+  </div>
+  <div class="card">
+    ${hasData ? sankeySVG(nodeDefs, linkDefs, { width: 900, height: 480 }) : `<div class="empty-hint">No ${mode === "planned" ? "planned budget" : "reconciled transactions"} for ${monthLabel(ym)} yet.</div>`}
+  </div>`;
+}
+function wireVisuals() {
+  wireMonthPicker("vis");
+  document.getElementById("visModeActual").onclick = () => { state.visualsMode = "actual"; renderTab(); };
+  document.getElementById("visModePlanned").onclick = () => { state.visualsMode = "planned"; renderTab(); };
 }
 
 // ───────────────────────────── boot ─────────────────────────────
