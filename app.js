@@ -755,6 +755,7 @@ function renderAccounts() {
   </tr>`).join("");
 
   const allocMonthActual = monthActuals(state.month);
+  const allocMonthPlanned = monthPlanned(state.month);
 
   return `
   <div class="card">
@@ -765,13 +766,15 @@ function renderAccounts() {
   </div>
   <div class="card">
     <h2>Allocate leftover cash</h2>
-    <p class="muted">${monthLabel(state.month)} actual so far: income ${fmtMoney(allocMonthActual.income)} &minus; spent ${fmtMoney(allocMonthActual.expense)} = <strong>${fmtMoney(allocMonthActual.net)}</strong> left over</p>
+    <p class="muted">${monthLabel(state.month)} planned (zero-based): income ${fmtMoney(allocMonthPlanned.income)} &minus; budgeted ${fmtMoney(allocMonthPlanned.expense)} = <strong>${fmtMoney(allocMonthPlanned.net)}</strong> to plan for &middot; actual so far: income ${fmtMoney(allocMonthActual.income)} &minus; spent ${fmtMoney(allocMonthActual.expense)} = <strong>${fmtMoney(allocMonthActual.net)}</strong> left over</p>
     <div style="display:flex;gap:10px;align-items:end;flex-wrap:wrap;">
       <div><label class="muted">Amount to allocate</label><br/><input type="text" inputmode="decimal" id="allocAmount" step="0.01" placeholder="0.00" /></div>
       <div><label class="muted">Month</label><br/><input type="text" id="allocMonth" value="${state.month}" style="width:100px" /></div>
-      <button class="btn secondary" id="useActualLeftoverBtn" title="Fill the amount above with this month's real income minus spending">Use actual leftover (${fmtMoney(allocMonthActual.net)})</button>
+      <button class="btn secondary" id="usePlannedLeftoverBtn" title="Start-of-month: fill with this month's budgeted income minus budgeted expenses, so you know where every dollar should go before it arrives">Use planned leftover (${fmtMoney(allocMonthPlanned.net)})</button>
+      <button class="btn secondary" id="useActualLeftoverBtn" title="End-of-month: fill with this month's real income minus real spending, after reconciling">Use actual leftover (${fmtMoney(allocMonthActual.net)})</button>
       <button class="btn secondary" id="previewAllocBtn">Preview</button>
     </div>
+    <p class="muted" style="margin-top:4px;">Planned = your zero-based target for the start of the month — use it to decide where paycheck dollars should go. Actual = what really happened — use it at month-end on Reconcile, once transactions are imported, before you click "Confirm &amp; apply" (that updates balances here, it doesn't move real money at your bank).</p>
     <div id="allocPreview"></div>
   </div>
   <div class="card">
@@ -858,6 +861,10 @@ function wireAccounts() {
     if (await deleteRow("k401_entries", id)) { state.k401Entries = state.k401Entries.filter((e) => e.id !== id); renderTab(); }
   });
   wireAutosave();
+  document.getElementById("usePlannedLeftoverBtn").onclick = () => {
+    const month = document.getElementById("allocMonth").value.trim() || state.month;
+    document.getElementById("allocAmount").value = monthPlanned(month).net.toFixed(2);
+  };
   document.getElementById("useActualLeftoverBtn").onclick = () => {
     const month = document.getElementById("allocMonth").value.trim() || state.month;
     document.getElementById("allocAmount").value = monthActuals(month).net.toFixed(2);
