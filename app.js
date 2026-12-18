@@ -753,6 +753,23 @@ function computeAllocation(amount) {
   }
   return { breakdown, unallocated: remaining };
 }
+async function applyAllocationRun(amount, month, breakdown) {
+  for (const [id, amt] of Object.entries(breakdown)) {
+    const a = state.accounts.find((x) => x.id === id);
+    if (!a) continue;
+    const newBalance = Number(a.balance) + amt;
+    await updateRow("accounts", id, { balance: newBalance });
+    a.balance = newBalance;
+    // keep the on-screen input (if any) in sync so the renderTab() the caller
+    // is about to do doesn't have harvestPendingEdits read its stale old value
+    // and overwrite the update we just made back in state.
+    const input = document.querySelector(`input[data-table="accounts"][data-id="${id}"][data-field="balance"]`);
+    if (input) input.value = newBalance;
+  }
+  const rec = await insertRow("allocations", { month, total_allocated: amount, breakdown });
+  if (rec) state.allocations.unshift(rec);
+  toast("Allocation applied.");
+}
 
 function wireAccounts() {
   document.getElementById("addAccount").onclick = async () => {
@@ -810,13 +827,7 @@ function wireAccounts() {
       ${unallocated > 0.01 ? `<p class="muted">${fmtMoney(unallocated)} left unallocated — no account has an allocation % set to absorb it.</p>` : ""}
       <button class="btn" id="confirmAllocBtn" style="margin-top:10px;">Confirm &amp; apply</button>`;
     document.getElementById("confirmAllocBtn").onclick = async () => {
-      for (const [id, amt] of Object.entries(breakdown)) {
-        const a = state.accounts.find((x) => x.id === id);
-        if (a) { await updateRow("accounts", id, { balance: Number(a.balance) + amt }); a.balance = Number(a.balance) + amt; }
-      }
-      const rec = await insertRow("allocations", { month, total_allocated: amount, breakdown });
-      if (rec) state.allocations.unshift(rec);
-      toast("Allocation applied.");
+      await applyAllocationRun(amount, month, breakdown);
       renderTab();
     };
   };
@@ -824,13 +835,57 @@ function wireAccounts() {
 
 // ───────────────────────────── reconcile tab ─────────────────────────────
 
+function reconcileSuggestions(ym) {
+  const taxCtx = buildIncomeTaxCtx();
+  const out = [];
+  for (const c of state.categories.filter((c) => !c.is_archived && c.kind === "expense" && !c.linked_income_source_id)) {
+    const { amount: planned } = categoryPlannedForMonth(c, ym, taxCtx);
+    const actual = -categoryActual(c.id, ym);
+    if (planned <= 0 && actual <= 0) continue;
+    const over = actual - planned;
+    if (planned > 0 && over > Math.max(50, planned * 0.2)) {
+      out.push({ bad: true, text: `${c.name} ran ${fmtMoney(over)} over its ${fmtMoney(planned)} budget this month.` });
+    } else if (planned > 0 && -over > Math.max(50, planned * 0.2)) {
+      out.push({ bad: false, text: `${c.name} came in ${fmtMoney(-over)} under budget this month.` });
+    }
+  }
+  return out;
+}
 function renderReconcile() {
   const monthTxns = state.transactions.filter((t) => t.month === state.month).sort((a, b) => (a.txn_date < b.txn_date ? 1 : -1));
   const totalIn = monthTxns.filter((t) => t.amount > 0).reduce((s, t) => s + t.amount, 0);
   const totalOut = monthTxns.filter((t) => t.amount < 0).reduce((s, t) => s + t.amount, 0);
+
+  const statementAccounts = state.accounts.filter((a) => !a.is_archived).sort((a, b) => Number(a.sort_order) - Number(b.sort_order));
+  const balanceRows = statementAccounts.map((a) => `<tr>
+    <td>${esc(a.name)} <span class="muted">(${esc(a.type)})</span></td>
+    ${a.type === "401k" ? `
+      <td><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="last_reconciled_balance" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${a.last_reconciled_balance ?? ""}" placeholder="statement ending balance" /></td>
+      <td><input class="cell" data-table="accounts" data-id="${a.id}" data-field="last_reconciled_date" type="date" value="${a.last_reconciled_date || ""}" /></td>
+      <td class="num muted">${fmtMoney(accountEffectiveBalance(a))} today</td>
+    ` : `
+      <td><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="balance" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${a.balance}" /></td>
+      <td class="muted">as of today</td>
+      <td></td>
+    `}
+  </tr>`).join("");
+
+  const planned = monthPlanned(state.month);
+  const actual = monthActuals(state.month);
+  const suggestions = reconcileSuggestions(state.month);
+  const { breakdown, unallocated } = computeAllocation(Math.max(0, actual.net));
+  const breakdownRows = Object.entries(breakdown).map(([id, amt]) => {
+    const a = state.accounts.find((x) => x.id === id);
+    return `<tr><td>${a ? esc(a.name) : "?"}</td><td class="num">${fmtMoney(amt)}</td></tr>`;
+  }).join("");
+
   return `
   <div class="card">
-    <div class="toolbar"><h2>Import bank CSV</h2>${monthPickerHTML("recon")}</div>
+    <div class="toolbar"><h2>Reconcile — ${monthLabel(state.month)}</h2>${monthPickerHTML("recon")}</div>
+    <p class="muted">Work through this each month-end: import transactions for every bank/card, update any statement-only balances (401k, brokerage), then check the true-up below.</p>
+  </div>
+  <div class="card">
+    <h2>1. Import bank/card CSV</h2>
     <p class="muted">Export a transaction CSV from your bank and paste it below, or choose the file. Nothing is saved until you review and click "Commit".</p>
     <input type="file" id="csvFile" accept=".csv,text/csv" />
     <textarea id="csvText" rows="6" style="width:100%;margin-top:8px;" placeholder="Date,Description,Amount&#10;2026-11-01,Paycheck,2500.00&#10;2026-11-02,Grocery Store,-84.12"></textarea>
@@ -841,6 +896,26 @@ function renderReconcile() {
     <h2>Transactions — ${monthLabel(state.month)} <small>${fmtMoney(totalIn)} in &middot; ${fmtMoney(totalOut)} out</small></h2>
     <table><thead><tr><th>Date</th><th>Description</th><th>Category</th><th class="num">Amount</th><th></th></tr></thead>
     <tbody>${monthTxns.map(txnRow).join("") || `<tr><td colspan="5" class="empty-hint">No transactions imported for this month yet.</td></tr>`}</tbody></table>
+  </div>
+  <div class="card">
+    <h2>2. Update statement-only balances <small>401k (last statement balance + date, projected forward automatically), brokerage/other (just type the new balance)</small></h2>
+    <table><thead><tr><th>Account</th><th>Statement balance</th><th>As of</th><th></th></tr></thead>
+    <tbody>${balanceRows || `<tr><td colspan="4" class="empty-hint">No accounts yet.</td></tr>`}</tbody></table>
+  </div>
+  <div class="card">
+    <h2>3. Month-end true-up</h2>
+    <div class="grid-3">
+      <div class="stat"><div class="label">Planned net</div><div class="value">${fmtMoney(planned.net)}</div></div>
+      <div class="stat"><div class="label">Actual net</div><div class="value ${actual.net >= 0 ? "good" : "bad"}">${fmtMoney(actual.net)}</div></div>
+      <div class="stat"><div class="label">Variance</div><div class="value" style="color:var(--${actual.net - planned.net >= 0 ? "good" : "bad"})">${fmtMoney(actual.net - planned.net)}</div></div>
+    </div>
+    ${suggestions.length ? `<ul style="margin-top:12px;">${suggestions.map((s) => `<li style="color:var(--${s.bad ? "bad" : "good"})">${s.text}</li>`).join("")}</ul>` : `<p class="muted" style="margin-top:12px;">No notable variances this month.</p>`}
+    <h3 style="margin-top:16px;">Suggested reallocation of ${fmtMoney(Math.max(0, actual.net))} actual leftover cash</h3>
+    ${actual.net > 0.01 ? `
+    <table style="margin-top:8px;"><thead><tr><th>Account</th><th class="num">Would receive</th></tr></thead><tbody>${breakdownRows || `<tr><td colspan="2" class="empty-hint">No account has an allocation % or fixed $ set — set one in Accounts &amp; Allocation.</td></tr>`}</tbody></table>
+    ${unallocated > 0.01 ? `<p class="muted">${fmtMoney(unallocated)} would be left unallocated.</p>` : ""}
+    ${Object.keys(breakdown).length ? `<button class="btn" id="applyTrueUpBtn" style="margin-top:10px;">Apply this allocation for ${monthLabel(state.month)}</button>` : ""}
+    ` : `<p class="muted">No positive leftover to allocate this month.</p>`}
   </div>`;
 }
 function txnRow(t) {
@@ -871,11 +946,19 @@ function wireReconcile() {
     state.importPreview = { headers, mapping: guessMapping(headers), dataRows: rows.slice(1), accountId: "", include: rows.slice(1).map(() => true), overrideCat: {} };
     renderImportArea();
   };
+  wireAutosave();
   wireAutosaveTxn();
   document.querySelectorAll("[data-del-txn]").forEach((b) => b.onclick = async () => {
     const id = b.dataset.delTxn;
     if (await deleteRow("transactions", id)) { state.transactions = state.transactions.filter((t) => t.id !== id); renderTab(); }
   });
+  const applyBtn = document.getElementById("applyTrueUpBtn");
+  if (applyBtn) applyBtn.onclick = async () => {
+    const actual = monthActuals(state.month);
+    const { breakdown } = computeAllocation(Math.max(0, actual.net));
+    await applyAllocationRun(Math.max(0, actual.net), state.month, breakdown);
+    renderTab();
+  };
 }
 function wireAutosaveTxn() {
   document.querySelectorAll("select.cell[data-table='transactions']").forEach((sel) => {
