@@ -157,6 +157,12 @@ async function deleteRow(table, id) {
   if (error) { toast(`Delete failed: ${error.message}`, true); return false; }
   return true;
 }
+async function bulkUpdateRows(table, ids, patch) {
+  if (!ids.length) return true;
+  const { error } = await sb.from(table).update(patch).in("id", ids);
+  if (error) { toast(`Update failed: ${error.message}`, true); return false; }
+  return true;
+}
 
 // ───────────────────────────── auth ─────────────────────────────
 
@@ -2055,14 +2061,20 @@ function renderSubscriptions() {
   const vendorGroups = {};
   for (const t of optionalTxns) {
     const key = normalizeVendor(t.description) || "other";
-    const g = (vendorGroups[key] ??= { label: key.replace(/\b\w/g, (ch) => ch.toUpperCase()), total: 0, count: 0 });
+    const g = (vendorGroups[key] ??= { key, label: key.replace(/\b\w/g, (ch) => ch.toUpperCase()), total: 0, count: 0 });
     g.total += -t.amount;
     g.count += 1;
   }
+  const classifyOptions = state.categories.filter((c) => !c.is_archived && c.kind === "expense")
+    .map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
   const vendorRows = Object.values(vendorGroups).sort((a, b) => b.total - a.total).map((v) => `<tr>
     <td>${esc(v.label)}</td>
     <td class="muted">${v.count}x</td>
     <td class="num ${v.total >= 0 ? "" : "good"}">${fmtMoney(v.total)}</td>
+    <td><select class="vendor-classify" data-vendor-key="${esc(v.key)}">
+      <option value="" selected disabled>Classify…</option>
+      ${classifyOptions}
+    </select></td>
   </tr>`).join("");
 
   const subs = state.subscriptions.filter((s) => !s.is_archived);
@@ -2119,8 +2131,9 @@ function renderSubscriptions() {
   </div>
   <div class="card">
     <h2>What's in "Other Expenses" this month <small>grouped by merchant, from your actual imported transactions</small></h2>
-    <table><thead><tr><th>Vendor</th><th>Count</th><th class="num">Spent</th></tr></thead>
-    <tbody>${vendorRows || `<tr><td colspan="3" class="empty-hint">No optional-expense transactions imported for ${monthLabel(ym)} yet.</td></tr>`}</tbody></table>
+    <p class="muted" style="margin-top:-6px;">Classify a vendor once and every transaction from it (any month) moves to that category, and the vendor's name is remembered as an auto-match keyword there — so future imports categorize it automatically.</p>
+    <table><thead><tr><th>Vendor</th><th>Count</th><th class="num">Spent</th><th>Classify</th></tr></thead>
+    <tbody>${vendorRows || `<tr><td colspan="4" class="empty-hint">No optional-expense transactions imported for ${monthLabel(ym)} yet.</td></tr>`}</tbody></table>
   </div>
   <div class="grid-3">
     <div class="card"><div class="stat"><div class="label">Active subscriptions</div><div class="value">${active.length}</div></div></div>
@@ -2141,6 +2154,23 @@ function renderSubscriptions() {
 }
 function wireSubscriptions() {
   wireMonthPicker("exp");
+  document.querySelectorAll("select.vendor-classify").forEach((sel) => {
+    sel.onchange = async () => {
+      const key = sel.dataset.vendorKey;
+      const categoryId = sel.value;
+      if (!categoryId) return;
+      const matchIds = state.transactions.filter((t) => (normalizeVendor(t.description) || "other") === key).map((t) => t.id);
+      if (!(await bulkUpdateRows("transactions", matchIds, { category_id: categoryId }))) return;
+      for (const t of state.transactions) if (matchIds.includes(t.id)) t.category_id = categoryId;
+      const cat = state.categories.find((c) => c.id === categoryId);
+      if (cat && !(cat.keywords || []).includes(key)) {
+        const newKeywords = [...(cat.keywords || []), key];
+        if (await updateRow("budget_categories", categoryId, { keywords: newKeywords })) cat.keywords = newKeywords;
+      }
+      toast(`Classified as ${cat ? cat.name : "selected category"} — ${matchIds.length} transaction(s) updated, future imports will match "${key}" automatically.`);
+      renderTab();
+    };
+  });
   document.getElementById("addSub").onclick = async () => {
     const r = await insertRow("subscriptions", { name: "New subscription", amount: 0, frequency: "monthly", sort_order: state.subscriptions.length });
     if (r) { state.subscriptions.push(r); renderTab(); }
