@@ -401,6 +401,31 @@ function renderBudget() {
       <td class="row-actions"><button class="icon-btn" data-archive-cat="${c.id}" title="Archive">&#128465;</button></td>
     </tr>`;
   }).join("");
+  const expenseSum = (list) => list.reduce((acc, c) => {
+    const { amount } = categoryPlannedForMonth(c, state.month, taxCtx);
+    acc.planned += amount;
+    acc.actual += -categoryActual(c.id, state.month);
+    return acc;
+  }, { planned: 0, actual: 0 });
+  const summaryRow = (label, sum) => `<tr style="font-weight:600;border-top:2px solid var(--border);">
+    <td>${label}</td>
+    <td class="num">${fmtMoney(sum.planned)}</td>
+    <td class="num">${fmtMoney(sum.actual)}</td>
+    <td class="num" style="color:var(--${sum.planned - sum.actual >= 0 ? "good" : "bad"})">${fmtMoney(sum.planned - sum.actual)}</td>
+    <td></td><td></td><td></td>
+  </tr>`;
+  const essentialCats = expense.filter((c) => c.is_necessity === true);
+  const optionalCats = expense.filter((c) => c.is_necessity === false);
+  const untaggedCats = expense.filter((c) => c.is_necessity !== true && c.is_necessity !== false);
+  const essentialSum = expenseSum(essentialCats);
+  const optionalSum = expenseSum(optionalCats);
+  const untaggedSum = expenseSum(untaggedCats);
+  const totalSum = { planned: essentialSum.planned + optionalSum.planned + untaggedSum.planned, actual: essentialSum.actual + optionalSum.actual + untaggedSum.actual };
+  const expenseSummaryRows = expense.length
+    ? summaryRow("Essential subtotal", essentialSum) + summaryRow("Optional subtotal", optionalSum)
+      + (untaggedCats.length ? summaryRow("Untagged subtotal", untaggedSum) : "")
+      + summaryRow("Total expenses", totalSum)
+    : "";
   return `
   <div class="card">
     <div class="toolbar"><h2>Budget — ${monthLabel(state.month)}</h2>${monthPickerHTML("budget")}</div>
@@ -414,7 +439,7 @@ function renderBudget() {
     <p class="muted" style="margin-top:6px;">Synced categories compute their planned amount from each income source's amount, frequency, and next payment date — net of 401k/HSA/other deductions and estimated taxes. "(approx)" means the source has no next-payment date set, so its annual total is just spread evenly across months instead of landing in its real month.</p>
     <h2 style="margin-top:20px;">Expenses</h2>
     <table><thead><tr><th>Category</th><th class="num">Planned</th><th class="num">Actual</th><th class="num">Variance</th><th>Auto-match keywords</th><th>Type</th><th></th></tr></thead>
-    <tbody>${rows(expense, true) || `<tr><td colspan="7" class="empty-hint">No expense categories.</td></tr>`}</tbody></table>
+    <tbody>${rows(expense, true) || `<tr><td colspan="7" class="empty-hint">No expense categories.</td></tr>`}${expenseSummaryRows}</tbody></table>
     <div style="display:flex;gap:8px;margin-top:8px;">
       <button class="btn secondary" id="addExpenseCat">+ Add expense category</button>
       <button class="btn secondary" id="openBudgetWizard">📋 Budget Wizard</button>
