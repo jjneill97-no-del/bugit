@@ -14,6 +14,7 @@ const state = {
   subscriptions: [],
   assets: [],
   k401Entries: [],
+  budgetMonthOverrides: [],
   expandedAccounts: new Set(),
   expandedIncome: new Set(),
   budgetWizardOpen: false,
@@ -112,7 +113,7 @@ function guessCategory(desc) {
 // ───────────────────────────── data access ─────────────────────────────
 
 async function loadAll() {
-  const [acc, cat, txn, alloc, goal, prof, inc, subs, assets, k401] = await Promise.all([
+  const [acc, cat, txn, alloc, goal, prof, inc, subs, assets, k401, bmo] = await Promise.all([
     sb.from("accounts").select("*").order("sort_order"),
     sb.from("budget_categories").select("*").order("sort_order"),
     sb.from("transactions").select("*").order("txn_date", { ascending: false }),
@@ -123,8 +124,9 @@ async function loadAll() {
     sb.from("subscriptions").select("*").order("sort_order"),
     sb.from("assets").select("*").order("sort_order"),
     sb.from("k401_entries").select("*").order("entry_date", { ascending: false }),
+    sb.from("budget_month_overrides").select("*"),
   ]);
-  for (const [name, r] of [["accounts", acc], ["categories", cat], ["transactions", txn], ["allocations", alloc], ["goals", goal], ["profile", prof], ["income sources", inc], ["subscriptions", subs], ["assets", assets], ["401k entries", k401]]) {
+  for (const [name, r] of [["accounts", acc], ["categories", cat], ["transactions", txn], ["allocations", alloc], ["goals", goal], ["profile", prof], ["income sources", inc], ["subscriptions", subs], ["assets", assets], ["401k entries", k401], ["budget month overrides", bmo]]) {
     if (r.error) { toast(`Load failed (${name}): ${r.error.message}`, true); }
   }
   state.accounts = acc.data || [];
@@ -137,6 +139,7 @@ async function loadAll() {
   state.subscriptions = subs.data || [];
   state.assets = assets.data || [];
   state.k401Entries = k401.data || [];
+  state.budgetMonthOverrides = bmo.data || [];
 }
 
 async function insertRow(table, row) {
@@ -208,7 +211,7 @@ function tabBtn(id, label) {
 // sitting in every other editable field into state first, so a field the user hasn't
 // blurred yet (and so hasn't saved) doesn't get wiped out by an unrelated save elsewhere.
 function harvestPendingEdits() {
-  const tables = { budget_categories: state.categories, accounts: state.accounts, goals: state.goals, income_sources: state.incomeSources, subscriptions: state.subscriptions, assets: state.assets, k401_entries: state.k401Entries };
+  const tables = { budget_categories: state.categories, accounts: state.accounts, goals: state.goals, income_sources: state.incomeSources, subscriptions: state.subscriptions, assets: state.assets, k401_entries: state.k401Entries, budget_month_overrides: state.budgetMonthOverrides };
   document.querySelectorAll("input.cell[data-table], select.cell[data-table], textarea.cell[data-table]").forEach((input) => {
     const { table, id, field, cast } = input.dataset;
     const list = tables[table];
@@ -380,9 +383,14 @@ function renderBudget() {
     const actualRaw = categoryActual(c.id, state.month);
     const actual = c.kind === "expense" ? -actualRaw : actualRaw;
     const variance = c.kind === "expense" ? planned - actual : actual - planned;
+    const override = linkedSrc ? null : categoryMonthOverride(c.id, state.month);
     const plannedCell = linkedSrc
       ? `<span title="Linked to income source — edit amount/frequency/deductions in Profile">🔗 ${fmtMoney(planned)}${approx ? " <span class='muted'>(approx)</span>" : ""}</span>`
-      : `<input class="cell num-input" data-table="budget_categories" data-id="${c.id}" data-field="planned_amount" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${c.planned_amount}" />`;
+      : override
+      ? `<input class="cell num-input" data-table="budget_month_overrides" data-id="${override.id}" data-field="planned_amount" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${override.planned_amount}" style="width:90px;" />
+         <button class="icon-btn" data-del-override="${override.id}" title="Reset to default (${fmtMoney(c.planned_amount)})">↺</button>`
+      : `<input class="cell num-input" data-table="budget_categories" data-id="${c.id}" data-field="planned_amount" data-cast="number" type="text" inputmode="decimal" step="0.01" value="${c.planned_amount}" style="width:90px;" />
+         <button class="icon-btn" data-add-override="${c.id}" title="Set a different amount just for ${monthLabel(state.month)}">✎</button>`;
     return `<tr>
       <td><input class="cell" data-table="budget_categories" data-id="${c.id}" data-field="name" value="${esc(c.name)}" /></td>
       <td class="num">${plannedCell}</td>
@@ -411,6 +419,7 @@ function renderBudget() {
       <button class="btn secondary" id="addExpenseCat">+ Add expense category</button>
       <button class="btn secondary" id="openBudgetWizard">📋 Budget Wizard</button>
     </div>
+    <p class="muted" style="margin-top:6px;">The number shown is the default, used for every month. Click ✎ to set a different amount just for ${monthLabel(state.month)} (e.g. a bigger Travel budget for a trip month) without changing any other month — ↺ resets it back to the default.</p>
   </div>
   <div class="card">
     <h2>Planned vs. actual</h2>
@@ -499,6 +508,20 @@ function wireBudget() {
     const next = c.is_necessity === true ? false : c.is_necessity === false ? null : true;
     if (await updateRow("budget_categories", id, { is_necessity: next })) { c.is_necessity = next; renderTab(); }
   });
+  document.querySelectorAll("[data-add-override]").forEach((b) => b.onclick = async () => {
+    const categoryId = b.dataset.addOverride;
+    const c = state.categories.find((x) => x.id === categoryId);
+    if (!c) return;
+    const r = await insertRow("budget_month_overrides", { category_id: categoryId, month: state.month, planned_amount: Number(c.planned_amount) || 0 });
+    if (r) { state.budgetMonthOverrides.push(r); renderTab(); }
+  });
+  document.querySelectorAll("[data-del-override]").forEach((b) => b.onclick = async () => {
+    const id = b.dataset.delOverride;
+    if (await deleteRow("budget_month_overrides", id)) {
+      state.budgetMonthOverrides = state.budgetMonthOverrides.filter((o) => o.id !== id);
+      renderTab();
+    }
+  });
   document.getElementById("openBudgetWizard").onclick = () => { state.budgetWizardOpen = true; renderTab(); };
   if (state.budgetWizardOpen) {
     document.getElementById("wizCancelBtn").onclick = () => { state.budgetWizardOpen = false; renderTab(); };
@@ -573,7 +596,7 @@ function wireAutosave() {
       if (cast === "nullable") value = value || null;
       const ok = await updateRow(table, id, { [field]: value });
       if (ok) {
-        const list = { budget_categories: state.categories, accounts: state.accounts, goals: state.goals, income_sources: state.incomeSources, subscriptions: state.subscriptions, assets: state.assets, k401_entries: state.k401Entries }[table];
+        const list = { budget_categories: state.categories, accounts: state.accounts, goals: state.goals, income_sources: state.incomeSources, subscriptions: state.subscriptions, assets: state.assets, k401_entries: state.k401Entries, budget_month_overrides: state.budgetMonthOverrides }[table];
         const row = list && list.find((r) => r.id === id);
         if (row) row[field] = value;
         toast("Saved");
@@ -681,6 +704,8 @@ function renderAccounts() {
     }).join(", ")}</td>
   </tr>`).join("");
 
+  const allocMonthActual = monthActuals(state.month);
+
   return `
   <div class="card">
     <h2>Accounts <small>allocation % splits new cash across accounts; fixed $ fills first, in priority order (lowest first); mark one "Primary" — the Projections tab assumes budgeted expenses are paid from it. A 401k account's balance is projected from linked income sources — click ▸ to reconcile against a real statement</small></h2>
@@ -690,9 +715,11 @@ function renderAccounts() {
   </div>
   <div class="card">
     <h2>Allocate leftover cash</h2>
+    <p class="muted">${monthLabel(state.month)} actual so far: income ${fmtMoney(allocMonthActual.income)} &minus; spent ${fmtMoney(allocMonthActual.expense)} = <strong>${fmtMoney(allocMonthActual.net)}</strong> left over</p>
     <div style="display:flex;gap:10px;align-items:end;flex-wrap:wrap;">
       <div><label class="muted">Amount to allocate</label><br/><input type="text" inputmode="decimal" id="allocAmount" step="0.01" placeholder="0.00" /></div>
       <div><label class="muted">Month</label><br/><input type="text" id="allocMonth" value="${state.month}" style="width:100px" /></div>
+      <button class="btn secondary" id="useActualLeftoverBtn" title="Fill the amount above with this month's real income minus spending">Use actual leftover (${fmtMoney(allocMonthActual.net)})</button>
       <button class="btn secondary" id="previewAllocBtn">Preview</button>
     </div>
     <div id="allocPreview"></div>
@@ -764,6 +791,10 @@ function wireAccounts() {
     if (await deleteRow("k401_entries", id)) { state.k401Entries = state.k401Entries.filter((e) => e.id !== id); renderTab(); }
   });
   wireAutosave();
+  document.getElementById("useActualLeftoverBtn").onclick = () => {
+    const month = document.getElementById("allocMonth").value.trim() || state.month;
+    document.getElementById("allocAmount").value = monthActuals(month).net.toFixed(2);
+  };
   document.getElementById("previewAllocBtn").onclick = () => {
     const amount = parseFloat(document.getElementById("allocAmount").value) || 0;
     const month = document.getElementById("allocMonth").value.trim() || state.month;
@@ -1507,11 +1538,16 @@ function plannedIncomeForMonth(s, ym, ctx) {
   }
   return { amount: occ * net, approx: false };
 }
+function categoryMonthOverride(categoryId, ym) {
+  return state.budgetMonthOverrides.find((o) => o.category_id === categoryId && o.month === ym) || null;
+}
 function categoryPlannedForMonth(c, ym, ctx) {
   if (c.linked_income_source_id) {
     const src = state.incomeSources.find((s) => s.id === c.linked_income_source_id && !s.is_archived);
     if (src) return plannedIncomeForMonth(src, ym, ctx);
   }
+  const override = categoryMonthOverride(c.id, ym);
+  if (override) return { amount: Number(override.planned_amount) || 0, approx: false, overridden: true };
   return { amount: Number(c.planned_amount) || 0, approx: false };
 }
 function renderIncomeSources() {

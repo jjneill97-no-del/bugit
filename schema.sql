@@ -47,6 +47,21 @@ create table if not exists budget_categories (
 );
 
 -- ─────────────────────────────────────────────────────────────────────────
+-- Budget month overrides: a per-calendar-month planned_amount for a category
+-- that differs from its default (e.g. a bigger Travel budget in a trip month).
+-- No row for a given (category_id, month) = use the category's own default.
+-- ─────────────────────────────────────────────────────────────────────────
+create table if not exists budget_month_overrides (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  category_id uuid not null references budget_categories(id) on delete cascade,
+  month text not null,  -- 'YYYY-MM'
+  planned_amount numeric(14,2) not null default 0,
+  created_at timestamptz not null default now(),
+  unique (category_id, month)
+);
+
+-- ─────────────────────────────────────────────────────────────────────────
 -- Transactions: bank CSV imports (and manual entries), reconciled to a
 -- budget category. amount is signed: positive = income, negative = expense.
 -- ─────────────────────────────────────────────────────────────────────────
@@ -236,7 +251,7 @@ do $$
 declare
   t text;
 begin
-  for t in select unnest(array['accounts','budget_categories','transactions','allocations','goals','income_sources','subscriptions','assets','k401_entries'])
+  for t in select unnest(array['accounts','budget_categories','budget_month_overrides','transactions','allocations','goals','income_sources','subscriptions','assets','k401_entries'])
   loop
     execute format('drop policy if exists "owner_select" on %I', t);
     execute format('drop policy if exists "owner_insert" on %I', t);
