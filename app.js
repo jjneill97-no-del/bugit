@@ -1471,6 +1471,26 @@ function lumpSumSetAside(source, amount, ctx, profile) {
   const ordinaryTax = amount * (ctx.marginalFedPct + stateRatePct) / 100;
   return { setAside: ordinaryTax, ordinaryTax, rateLabel: `${(ctx.marginalFedPct + stateRatePct).toFixed(1)}% marginal income tax (federal + state)` };
 }
+// Same idea as lumpSumSetAside, but for a RECURRING source's regular monthly
+// installment rather than a one-off extra payment — so it applies this year's
+// blended rate for that income type (total annual tax on that bucket ÷ that bucket's
+// annual gross) to the month's slice, instead of incremental/marginal math meant for
+// an ad hoc amount on top of what's already configured.
+function monthlyTaxReserve(source, monthlyAmount, ctx, profile, rows) {
+  const stateRatePct = Number(profile.state_withholding_pct) || 0;
+  if (source.treatment === "self_employment" || source.treatment === "k1_active") {
+    const se = computeSelfEmploymentTax(rows, ctx);
+    const seRate = se.seGross > 0 ? se.total / se.seGross : 0;
+    return monthlyAmount * seRate + monthlyAmount * (ctx.marginalFedPct + stateRatePct) / 100;
+  }
+  if (source.treatment === "c_corp_dividend") {
+    const divGrossAnnual = rows.filter((r) => r.treatment === "c_corp_dividend").reduce((s, r) => s + incomeAnnualAmount(r), 0);
+    const divTaxAnnual = computeQualifiedDividendTax(ctx.federalTaxableIncome, divGrossAnnual, profile.filing_status).tax;
+    const divRate = divGrossAnnual > 0 ? divTaxAnnual / divGrossAnnual : 0;
+    return monthlyAmount * divRate;
+  }
+  return monthlyAmount * (ctx.marginalFedPct + stateRatePct) / 100;
+}
 function renderTaxes() {
   const rows = state.incomeSources.filter((s) => !s.is_archived);
   const p = state.profile || {};
@@ -2470,8 +2490,10 @@ function renderVisuals() {
   // Planned mode can trace each linked income source back to its gross pay and show
   // where 401k/HSA deductions and payroll withholding actually go — actual mode can't
   // (a bank deposit is already net; nothing withholds money that never hit the bank).
-  let incomeNodes, incomeLinks, totalIncome, ded401kTotal = 0, dedOtherTotal = 0, withheldTotal = 0;
+  let incomeNodes, incomeLinks, totalIncome, ded401kTotal = 0, dedOtherTotal = 0, withheldTotal = 0, taxReserveTotal = 0;
   if (mode === "planned") {
+    const allRows = state.incomeSources.filter((s) => !s.is_archived);
+    const profile = state.profile || {};
     incomeNodes = []; incomeLinks = []; totalIncome = 0;
     for (const c of incomeCats) {
       const src = c.linked_income_source_id ? state.incomeSources.find((s) => s.id === c.linked_income_source_id && !s.is_archived) : null;
@@ -2482,7 +2504,13 @@ function renderVisuals() {
         if (b.ded401k > 0.004) { incomeLinks.push({ source: `inc_${c.id}`, target: "ded401k", value: b.ded401k }); ded401kTotal += b.ded401k; }
         if (b.dedOther > 0.004) { incomeLinks.push({ source: `inc_${c.id}`, target: "dedother", value: b.dedOther }); dedOtherTotal += b.dedOther; }
         if (b.withheld > 0.004) { incomeLinks.push({ source: `inc_${c.id}`, target: "withheld", value: b.withheld }); withheldTotal += b.withheld; }
-        if (b.net > 0.004) { incomeLinks.push({ source: `inc_${c.id}`, target: "total", value: b.net }); totalIncome += b.net; }
+        // Nothing is withheld on K1/self-employment/dividend income — set aside this
+        // month's estimated share of what it'll owe before it ever reaches take-home,
+        // so "leftover to allocate" doesn't suggest investing money that's really owed.
+        const reserve = src.treatment === "w2" ? 0 : Math.min(b.net, Math.max(0, monthlyTaxReserve(src, b.net, taxCtx, profile, allRows)));
+        if (reserve > 0.004) { incomeLinks.push({ source: `inc_${c.id}`, target: "taxreserve", value: reserve }); taxReserveTotal += reserve; }
+        const keep = b.net - reserve;
+        if (keep > 0.004) { incomeLinks.push({ source: `inc_${c.id}`, target: "total", value: keep }); totalIncome += keep; }
       } else {
         const v = Math.max(0, amountFor(c));
         if (v <= 0.004) continue;
@@ -2509,6 +2537,7 @@ function renderVisuals() {
     ...(ded401kTotal > 0.004 ? [{ id: "ded401k", label: "401k contributions", column: 1 }] : []),
     ...(dedOtherTotal > 0.004 ? [{ id: "dedother", label: "HSA / other deductions", column: 1 }] : []),
     ...(withheldTotal > 0.004 ? [{ id: "withheld", label: "Taxes withheld", column: 1 }] : []),
+    ...(taxReserveTotal > 0.004 ? [{ id: "taxreserve", label: "Tax reserve (est., not yet withheld)", column: 1 }] : []),
     { id: "total", label: mode === "planned" ? "Take-home pay" : "Total income", column: 1 },
     { id: "essential", label: "Essential expenses", column: 2 },
     { id: "optional", label: "Other expenses", column: 2 },
@@ -2524,7 +2553,7 @@ function renderVisuals() {
     ...Object.entries(breakdown).map(([accId, amt]) => ({ source: "leftover", target: `acc_${accId}`, value: amt })),
     ...(unallocated > 0.5 ? [{ source: "leftover", target: "unalloc", value: unallocated }] : []),
   ];
-  const hasData = totalIncome > 0.004 || ded401kTotal > 0.004 || withheldTotal > 0.004;
+  const hasData = totalIncome > 0.004 || ded401kTotal > 0.004 || withheldTotal > 0.004 || taxReserveTotal > 0.004;
 
   return `
   <div class="card">
@@ -2534,7 +2563,7 @@ function renderVisuals() {
       <button class="btn ${mode === "planned" ? "" : "secondary"}" id="visModePlanned">Planned (zero-based)</button>
     </div>
     <p class="muted" style="margin-top:8px;">${mode === "planned"
-      ? "This month's budgeted plan, traced from gross pay through 401k/HSA deductions and payroll withholding down to take-home, expenses, and the leftover split across accounts by your allocation rules on Accounts &amp; Allocation. K-1/self-employment/dividend income has nothing withheld here by design — see Taxes for what's still owed on those."
+      ? "This month's budgeted plan, traced from gross pay through 401k/HSA deductions, payroll withholding, and an estimated tax reserve for K-1/self-employment/dividend income (nobody withholds that automatically, so this carves out this year's blended rate before it counts as spendable) down to take-home, expenses, and the leftover split across accounts by your allocation rules on Accounts &amp; Allocation. For a specific one-off payment instead of this month's average, use the Taxes tab's lump-sum calculator."
       : "This month's real transactions — import them on Reconcile first to see real numbers here. A bank deposit is already net, so gross pay and withholding can't be shown in this mode."}</p>
   </div>
   <div class="card">
