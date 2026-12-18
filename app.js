@@ -196,12 +196,12 @@ function render() {
       ${tabBtn("taxes", "Taxes")}
       ${tabBtn("budget", "Budget")}
       ${tabBtn("subscriptions", "Expenses")}
-      ${tabBtn("accounts", "Accounts & Allocation")}
+      ${tabBtn("accounts", "Accounts")}
+      ${tabBtn("visuals", "Allocation")}
       ${tabBtn("assets", "Assets")}
       ${tabBtn("reconcile", "Reconcile")}
       ${tabBtn("goals", "Goals")}
       ${tabBtn("projections", "Projections")}
-      ${tabBtn("visuals", "Visuals")}
       ${tabBtn("profile", "Profile")}
     </nav>
     <div id="tabContent"></div>
@@ -329,7 +329,7 @@ function renderDashboard() {
   <div class="grid-2">
     <div class="card">
       <h2>Allocation mix <small>share of new cash, by account</small></h2>
-      ${allocAccounts.length ? `<div class="chart-wrap"><canvas id="allocChart"></canvas></div>` : `<div class="empty-hint">No accounts have an allocation % yet — set one in Accounts &amp; Allocation.</div>`}
+      ${allocAccounts.length ? `<div class="chart-wrap"><canvas id="allocChart"></canvas></div>` : `<div class="empty-hint">No accounts have an allocation % yet — set one on the Allocation tab.</div>`}
     </div>
     <div class="card">
       <h2>Goals</h2>
@@ -728,6 +728,7 @@ const K401_ENTRY_KINDS = {
 };
 function renderAccounts() {
   const accs = state.accounts.filter((a) => !a.is_archived);
+  const projectedBalances = projectAccountBalances(1).timeline[1]?.balances || {};
   const rows = accs.map((a) => {
     const is401k = a.type === "401k";
     const expanded = is401k && state.expandedAccounts.has(a.id);
@@ -741,9 +742,7 @@ function renderAccounts() {
     </select></td>
     <td><input class="cell" data-table="accounts" data-id="${a.id}" data-field="institution" value="${esc(a.institution || "")}" /></td>
     <td class="num">${balanceCell}</td>
-    <td class="num"><span style="white-space:nowrap;display:inline-flex;align-items:center;gap:3px;"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_pct" data-cast="number" type="text" inputmode="decimal" step="0.1" value="${a.allocation_pct}" style="width:60px" />%</span></td>
-    <td class="num"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_fixed" data-cast="number" type="text" inputmode="decimal" step="0.01" placeholder="—" value="${a.allocation_fixed ?? ""}" /></td>
-    <td class="num"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_priority" data-cast="number" type="text" inputmode="decimal" step="1" value="${a.allocation_priority}" style="width:50px" /></td>
+    <td class="num muted" title="One month out, assuming linked income/expenses and your current allocation rules on the Allocation tab">${fmtMoney((projectedBalances[a.id]) ?? accountEffectiveBalance(a))}</td>
     <td style="text-align:center;">${a.is_primary
       ? `<span title="Projections assume expenses are paid from this account">★ Primary</span>`
       : `<button type="button" class="btn secondary" data-set-primary="${a.id}">Set primary</button>`}</td>
@@ -754,41 +753,12 @@ function renderAccounts() {
   </tr>${expanded ? k401DetailRow(a) : ""}`;
   }).join("");
 
-  const allocHistory = state.allocations.slice(0, 8).map((al) => `<tr>
-    <td>${monthLabel(al.month)}</td><td class="num">${fmtMoney(al.total_allocated)}</td>
-    <td>${Object.entries(al.breakdown || {}).map(([id, amt]) => {
-      const acc = state.accounts.find((a) => a.id === id);
-      return `${acc ? esc(acc.name) : "?"}: ${fmtMoney(amt)}`;
-    }).join(", ")}</td>
-  </tr>`).join("");
-
-  const allocMonthActual = monthActuals(state.month);
-  const allocMonthPlanned = monthPlanned(state.month);
-
   return `
   <div class="card">
-    <h2>Accounts <small>allocation % splits new cash across accounts; fixed $ fills first, in priority order (lowest first); mark one "Primary" — the Projections tab assumes budgeted expenses are paid from it. A 401k account's balance is projected from linked income sources — click ▸ to reconcile against a real statement</small></h2>
-    <table><thead><tr><th>Name</th><th>Type</th><th>Institution</th><th class="num">Balance</th><th class="num">Alloc %</th><th class="num">Fixed $ first</th><th class="num">Priority</th><th>Primary</th><th></th></tr></thead>
-    <tbody>${rows || `<tr><td colspan="9" class="empty-hint">No accounts yet.</td></tr>`}</tbody></table>
+    <h2>Accounts <small>mark one "Primary" — the Projections tab assumes budgeted expenses are paid from it. A 401k account's balance is projected from linked income sources — click ▸ to reconcile against a real statement. Set Alloc %/Fixed $/Priority and run allocations on the Allocation tab.</small></h2>
+    <table><thead><tr><th>Name</th><th>Type</th><th>Institution</th><th class="num">Balance</th><th class="num">Projected (next month)</th><th>Primary</th><th></th></tr></thead>
+    <tbody>${rows || `<tr><td colspan="7" class="empty-hint">No accounts yet.</td></tr>`}</tbody></table>
     <button class="btn secondary" id="addAccount" style="margin-top:8px;">+ Add account</button>
-  </div>
-  <div class="card">
-    <h2>Allocate leftover cash</h2>
-    <p class="muted">${monthLabel(state.month)} planned (zero-based): income ${fmtMoney(allocMonthPlanned.income)} &minus; budgeted ${fmtMoney(allocMonthPlanned.expense)} = <strong>${fmtMoney(allocMonthPlanned.net)}</strong> to plan for &middot; actual so far: income ${fmtMoney(allocMonthActual.income)} &minus; spent ${fmtMoney(allocMonthActual.expense)} = <strong>${fmtMoney(allocMonthActual.net)}</strong> left over</p>
-    <div style="display:flex;gap:10px;align-items:end;flex-wrap:wrap;">
-      <div><label class="muted">Amount to allocate</label><br/><input type="text" inputmode="decimal" id="allocAmount" step="0.01" placeholder="0.00" /></div>
-      <div><label class="muted">Month</label><br/><input type="text" id="allocMonth" value="${state.month}" style="width:100px" /></div>
-      <button class="btn secondary" id="usePlannedLeftoverBtn" title="Start-of-month: fill with this month's budgeted income minus budgeted expenses, so you know where every dollar should go before it arrives">Use planned leftover (${fmtMoney(allocMonthPlanned.net)})</button>
-      <button class="btn secondary" id="useActualLeftoverBtn" title="End-of-month: fill with this month's real income minus real spending, after reconciling">Use actual leftover (${fmtMoney(allocMonthActual.net)})</button>
-      <button class="btn secondary" id="previewAllocBtn">Preview</button>
-    </div>
-    <p class="muted" style="margin-top:4px;">Planned = your zero-based target for the start of the month — use it to decide where paycheck dollars should go. Actual = what really happened — use it at month-end on Reconcile, once transactions are imported, before you click "Confirm &amp; apply" (that updates balances here, it doesn't move real money at your bank).</p>
-    <div id="allocPreview"></div>
-  </div>
-  <div class="card">
-    <h2>Allocation history</h2>
-    <table><thead><tr><th>Month</th><th class="num">Total</th><th>Breakdown</th></tr></thead>
-    <tbody>${allocHistory || `<tr><td colspan="3" class="empty-hint">No allocations recorded yet.</td></tr>`}</tbody></table>
   </div>`;
 }
 
@@ -831,6 +801,85 @@ async function applyAllocationRun(amount, month, breakdown) {
   if (rec) state.allocations.unshift(rec);
   toast("Allocation applied.");
 }
+// Shared by the Allocation tab: per-account Alloc %/Fixed $/Priority rules, the
+// "Allocate leftover cash" preview/apply flow, and allocation history. Lives here
+// (not Accounts) so configuring the rules and running them sits next to the Sankey
+// that visualizes what they'll do.
+function allocationRulesAndRunCardHTML() {
+  const accs = state.accounts.filter((a) => !a.is_archived);
+  const ruleRows = accs.map((a) => `<tr>
+    <td>${esc(a.name)}</td>
+    <td class="num"><span style="white-space:nowrap;display:inline-flex;align-items:center;gap:3px;"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_pct" data-cast="number" type="text" inputmode="decimal" step="0.1" value="${a.allocation_pct}" style="width:60px" />%</span></td>
+    <td class="num"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_fixed" data-cast="number" type="text" inputmode="decimal" step="0.01" placeholder="—" value="${a.allocation_fixed ?? ""}" /></td>
+    <td class="num"><input class="cell num-input" data-table="accounts" data-id="${a.id}" data-field="allocation_priority" data-cast="number" type="text" inputmode="decimal" step="1" value="${a.allocation_priority}" style="width:50px" /></td>
+  </tr>`).join("");
+
+  const allocHistory = state.allocations.slice(0, 8).map((al) => `<tr>
+    <td>${monthLabel(al.month)}</td><td class="num">${fmtMoney(al.total_allocated)}</td>
+    <td>${Object.entries(al.breakdown || {}).map(([id, amt]) => {
+      const acc = state.accounts.find((a) => a.id === id);
+      return `${acc ? esc(acc.name) : "?"}: ${fmtMoney(amt)}`;
+    }).join(", ")}</td>
+  </tr>`).join("");
+
+  const allocMonthActual = monthActuals(state.month);
+  const allocMonthPlanned = monthPlanned(state.month);
+
+  return `
+  <div class="card">
+    <h2>Allocation rules <small>Alloc % splits leftover cash across accounts; Fixed $ fills first, in priority order (lowest first)</small></h2>
+    <table><thead><tr><th>Account</th><th class="num">Alloc %</th><th class="num">Fixed $ first</th><th class="num">Priority</th></tr></thead>
+    <tbody>${ruleRows || `<tr><td colspan="4" class="empty-hint">No accounts yet — add one on the Accounts tab.</td></tr>`}</tbody></table>
+  </div>
+  <div class="card">
+    <h2>Allocate leftover cash</h2>
+    <p class="muted">${monthLabel(state.month)} planned (zero-based): income ${fmtMoney(allocMonthPlanned.income)} &minus; budgeted ${fmtMoney(allocMonthPlanned.expense)} = <strong>${fmtMoney(allocMonthPlanned.net)}</strong> to plan for &middot; actual so far: income ${fmtMoney(allocMonthActual.income)} &minus; spent ${fmtMoney(allocMonthActual.expense)} = <strong>${fmtMoney(allocMonthActual.net)}</strong> left over</p>
+    <div style="display:flex;gap:10px;align-items:end;flex-wrap:wrap;">
+      <div><label class="muted">Amount to allocate</label><br/><input type="text" inputmode="decimal" id="allocAmount" step="0.01" placeholder="0.00" /></div>
+      <div><label class="muted">Month</label><br/><input type="text" id="allocMonth" value="${state.month}" style="width:100px" /></div>
+      <button class="btn secondary" id="usePlannedLeftoverBtn" title="Start-of-month: fill with this month's budgeted income minus budgeted expenses, so you know where every dollar should go before it arrives">Use planned leftover (${fmtMoney(allocMonthPlanned.net)})</button>
+      <button class="btn secondary" id="useActualLeftoverBtn" title="End-of-month: fill with this month's real income minus real spending, after reconciling">Use actual leftover (${fmtMoney(allocMonthActual.net)})</button>
+      <button class="btn secondary" id="previewAllocBtn">Preview</button>
+    </div>
+    <p class="muted" style="margin-top:4px;">Planned = your zero-based target for the start of the month — use it to decide where paycheck dollars should go. Actual = what really happened — use it at month-end on Reconcile, once transactions are imported, before you click "Confirm &amp; apply" (that updates balances here, it doesn't move real money at your bank).</p>
+    <div id="allocPreview"></div>
+  </div>
+  <div class="card">
+    <h2>Allocation history</h2>
+    <table><thead><tr><th>Month</th><th class="num">Total</th><th>Breakdown</th></tr></thead>
+    <tbody>${allocHistory || `<tr><td colspan="3" class="empty-hint">No allocations recorded yet.</td></tr>`}</tbody></table>
+  </div>`;
+}
+function wireAllocationRulesAndRunCard() {
+  wireAutosave();
+  document.getElementById("usePlannedLeftoverBtn").onclick = () => {
+    const month = document.getElementById("allocMonth").value.trim() || state.month;
+    document.getElementById("allocAmount").value = monthPlanned(month).net.toFixed(2);
+  };
+  document.getElementById("useActualLeftoverBtn").onclick = () => {
+    const month = document.getElementById("allocMonth").value.trim() || state.month;
+    document.getElementById("allocAmount").value = monthActuals(month).net.toFixed(2);
+  };
+  document.getElementById("previewAllocBtn").onclick = () => {
+    const amount = parseFloat(document.getElementById("allocAmount").value) || 0;
+    const month = document.getElementById("allocMonth").value.trim() || state.month;
+    if (amount <= 0) { toast("Enter an amount greater than 0.", true); return; }
+    const { breakdown, unallocated } = computeAllocation(amount);
+    const rows = Object.entries(breakdown).map(([id, amt]) => {
+      const a = state.accounts.find((x) => x.id === id);
+      return `<tr><td>${a ? esc(a.name) : "?"}</td><td class="num">${fmtMoney(amt)}</td><td class="num">${fmtMoney((a ? Number(a.balance) : 0) + amt)}</td></tr>`;
+    }).join("");
+    document.getElementById("allocPreview").innerHTML = `
+      <table style="margin-top:12px;"><thead><tr><th>Account</th><th class="num">Receives</th><th class="num">New balance</th></tr></thead>
+      <tbody>${rows}</tbody></table>
+      ${unallocated > 0.01 ? `<p class="muted">${fmtMoney(unallocated)} left unallocated — no account has an allocation % set to absorb it.</p>` : ""}
+      <button class="btn" id="confirmAllocBtn" style="margin-top:10px;">Confirm &amp; apply</button>`;
+    document.getElementById("confirmAllocBtn").onclick = async () => {
+      await applyAllocationRun(amount, month, breakdown);
+      renderTab();
+    };
+  };
+}
 
 function wireAccounts() {
   document.getElementById("addAccount").onclick = async () => {
@@ -869,33 +918,6 @@ function wireAccounts() {
     if (await deleteRow("k401_entries", id)) { state.k401Entries = state.k401Entries.filter((e) => e.id !== id); renderTab(); }
   });
   wireAutosave();
-  document.getElementById("usePlannedLeftoverBtn").onclick = () => {
-    const month = document.getElementById("allocMonth").value.trim() || state.month;
-    document.getElementById("allocAmount").value = monthPlanned(month).net.toFixed(2);
-  };
-  document.getElementById("useActualLeftoverBtn").onclick = () => {
-    const month = document.getElementById("allocMonth").value.trim() || state.month;
-    document.getElementById("allocAmount").value = monthActuals(month).net.toFixed(2);
-  };
-  document.getElementById("previewAllocBtn").onclick = () => {
-    const amount = parseFloat(document.getElementById("allocAmount").value) || 0;
-    const month = document.getElementById("allocMonth").value.trim() || state.month;
-    if (amount <= 0) { toast("Enter an amount greater than 0.", true); return; }
-    const { breakdown, unallocated } = computeAllocation(amount);
-    const rows = Object.entries(breakdown).map(([id, amt]) => {
-      const a = state.accounts.find((x) => x.id === id);
-      return `<tr><td>${a ? esc(a.name) : "?"}</td><td class="num">${fmtMoney(amt)}</td><td class="num">${fmtMoney((a ? Number(a.balance) : 0) + amt)}</td></tr>`;
-    }).join("");
-    document.getElementById("allocPreview").innerHTML = `
-      <table style="margin-top:12px;"><thead><tr><th>Account</th><th class="num">Receives</th><th class="num">New balance</th></tr></thead>
-      <tbody>${rows}</tbody></table>
-      ${unallocated > 0.01 ? `<p class="muted">${fmtMoney(unallocated)} left unallocated — no account has an allocation % set to absorb it.</p>` : ""}
-      <button class="btn" id="confirmAllocBtn" style="margin-top:10px;">Confirm &amp; apply</button>`;
-    document.getElementById("confirmAllocBtn").onclick = async () => {
-      await applyAllocationRun(amount, month, breakdown);
-      renderTab();
-    };
-  };
 }
 
 // ───────────────────────────── reconcile tab ─────────────────────────────
@@ -941,7 +963,7 @@ function renderReconcile() {
   const { breakdown, unallocated } = computeAllocation(Math.max(0, actual.net));
   const breakdownRows = Object.entries(breakdown).map(([id, amt]) => {
     const a = state.accounts.find((x) => x.id === id);
-    return `<tr><td>${a ? esc(a.name) : "?"}</td><td class="num">${fmtMoney(amt)}</td></tr>`;
+    return `<tr><td>${a ? esc(a.name) : "?"}</td><td class="num">${fmtMoney(amt)}</td><td class="num">${fmtMoney((a ? Number(a.balance) : 0) + amt)}</td></tr>`;
   }).join("");
 
   return `
@@ -977,7 +999,7 @@ function renderReconcile() {
     ${suggestions.length ? `<ul style="margin-top:12px;">${suggestions.map((s) => `<li style="color:var(--${s.bad ? "bad" : "good"})">${s.text}</li>`).join("")}</ul>` : `<p class="muted" style="margin-top:12px;">No notable variances this month.</p>`}
     <h3 style="margin-top:16px;">Suggested reallocation of ${fmtMoney(Math.max(0, actual.net))} actual leftover cash</h3>
     ${actual.net > 0.01 ? `
-    <table style="margin-top:8px;"><thead><tr><th>Account</th><th class="num">Would receive</th></tr></thead><tbody>${breakdownRows || `<tr><td colspan="2" class="empty-hint">No account has an allocation % or fixed $ set — set one in Accounts &amp; Allocation.</td></tr>`}</tbody></table>
+    <table style="margin-top:8px;"><thead><tr><th>Account</th><th class="num">Would receive</th><th class="num">New balance</th></tr></thead><tbody>${breakdownRows || `<tr><td colspan="3" class="empty-hint">No account has an allocation % or fixed $ set — set one on the Allocation tab.</td></tr>`}</tbody></table>
     ${unallocated > 0.01 ? `<p class="muted">${fmtMoney(unallocated)} would be left unallocated.</p>` : ""}
     ${Object.keys(breakdown).length ? `<button class="btn" id="applyTrueUpBtn" style="margin-top:10px;">Apply this allocation for ${monthLabel(state.month)}</button>` : ""}
     ` : `<p class="muted">No positive leftover to allocate this month.</p>`}
@@ -1637,7 +1659,7 @@ function wireTaxes() {
         </div>
         <button class="btn" id="lumpApplyBtn">Record ${fmtMoney(result.setAside)} as allocated</button>
       </div>
-      <p class="muted" style="margin-top:8px;">Run the remaining ${fmtMoney(keep)} through "Allocate leftover cash" on Accounts &amp; Allocation to split it per your normal rules.</p>`;
+      <p class="muted" style="margin-top:8px;">Run the remaining ${fmtMoney(keep)} through "Allocate leftover cash" on the Allocation tab to split it per your normal rules.</p>`;
     document.getElementById("lumpApplyBtn").onclick = async () => {
       const accId = document.getElementById("lumpTargetAcc").value;
       if (!accId) { toast("Choose an account first.", true); return; }
@@ -1711,7 +1733,7 @@ function renderProjections() {
   return `
   <div class="card">
     <h2>12-month projection <small>assumes current income sources, budgeted expenses, and allocation rules stay constant — no investment growth/returns modeled, contributions only</small></h2>
-    ${!primary ? `<p class="empty-hint">No account is marked "Primary" in Accounts &amp; Allocation — expenses won't be deducted and leftover cash won't auto-allocate until you set one.</p>` : ""}
+    ${!primary ? `<p class="empty-hint">No account is marked "Primary" on the Accounts tab — expenses won't be deducted and leftover cash won't auto-allocate until you set one.</p>` : ""}
     ${unlinkedCount > 0 ? `<p class="empty-hint">${unlinkedCount} income source(s) have no "Deposit to" account set in the Income tab — they won't show up in any account's growth here.</p>` : ""}
     <div class="chart-wrap" style="height:280px;"><canvas id="projectionChart"></canvas></div>
   </div>
@@ -1935,7 +1957,7 @@ function renderIncomeSources() {
     </div>
     <div class="stat" style="margin-top:10px;"><div class="label">Est. net take-home from W2 sources (annual)</div><div class="value">${fmtMoney(netTakeHomeAnnual)}</div></div>
     <p class="muted" style="margin-top:10px;">Federal estimate uses 2025 IRS brackets/standard deduction by filing status — the most recent figures we're confident citing; the IRS adjusts these ~2-3%/yr and recent legislation changed some amounts, so treat this as approximate and set your own % above if you find a more precise figure on a paystub. Excludes C-corp dividend income (likely taxed at lower qualified-dividend rates, not modeled here).</p>
-    <p class="muted" style="margin-top:10px;">401k/HSA contributions never hit your bank account — update those account balances directly in Accounts &amp; Allocation when you see them post. Non-W2 income (K-1, dividends, interest, self-employment) isn't payroll-withheld here; budget for quarterly estimated taxes separately.</p>
+    <p class="muted" style="margin-top:10px;">401k/HSA contributions never hit your bank account — update those account balances directly on the Accounts tab when you see them post. Non-W2 income (K-1, dividends, interest, self-employment) isn't payroll-withheld here; budget for quarterly estimated taxes separately.</p>
   </div>`;
 }
 function wireIncomeSources() {
@@ -2563,27 +2585,19 @@ function renderVisuals() {
       <button class="btn ${mode === "planned" ? "" : "secondary"}" id="visModePlanned">Planned (zero-based)</button>
     </div>
     <p class="muted" style="margin-top:8px;">${mode === "planned"
-      ? "This month's budgeted plan, traced from gross pay through 401k/HSA deductions, payroll withholding, and an estimated tax reserve for K-1/self-employment/dividend income (nobody withholds that automatically, so this carves out this year's blended rate before it counts as spendable) down to take-home, expenses, and the leftover split across accounts by your allocation rules on Accounts &amp; Allocation. For a specific one-off payment instead of this month's average, use the Taxes tab's lump-sum calculator."
+      ? "This month's budgeted plan, traced from gross pay through 401k/HSA deductions, payroll withholding, and an estimated tax reserve for K-1/self-employment/dividend income (nobody withholds that automatically, so this carves out this year's blended rate before it counts as spendable) down to take-home, expenses, and the leftover split across accounts by the allocation rules below. For a specific one-off payment instead of this month's average, use the Taxes tab's lump-sum calculator."
       : "This month's real transactions — import them on Reconcile first to see real numbers here. A bank deposit is already net, so gross pay and withholding can't be shown in this mode."}</p>
   </div>
   <div class="card">
     ${hasData ? sankeySVG(nodeDefs, linkDefs, { width: 900, height: 480 }) : `<div class="empty-hint">No ${mode === "planned" ? "planned budget" : "reconciled transactions"} for ${monthLabel(ym)} yet.</div>`}
   </div>
-  <div class="card">
-    <h2>Suggested leftover allocation</h2>
-    ${leftover > 0.004 ? `
-    <table><thead><tr><th>Account</th><th class="num">Receives</th></tr></thead><tbody>
-      ${Object.entries(breakdown).map(([accId, amt]) => `<tr><td>${esc((state.accounts.find((a) => a.id === accId) || {}).name || "Account")}</td><td class="num">${fmtMoney(amt)}</td></tr>`).join("")}
-      ${unallocated > 0.5 ? `<tr><td>Unallocated <small class="muted">(no account has an allocation rule for this)</small></td><td class="num">${fmtMoney(unallocated)}</td></tr>` : ""}
-    </tbody></table>
-    <p class="muted" style="margin-top:8px;">Based on each account's Alloc % / Fixed $ / Priority rules on Accounts &amp; Allocation — go there to actually apply it.</p>
-    ` : `<p class="empty-hint">No leftover this month.</p>`}
-  </div>`;
+  ${allocationRulesAndRunCardHTML()}`;
 }
 function wireVisuals() {
   wireMonthPicker("vis");
   document.getElementById("visModeActual").onclick = () => { state.visualsMode = "actual"; renderTab(); };
   document.getElementById("visModePlanned").onclick = () => { state.visualsMode = "planned"; renderTab(); };
+  wireAllocationRulesAndRunCard();
 }
 
 // ───────────────────────────── boot ─────────────────────────────
