@@ -526,23 +526,48 @@ function wireBudget() {
   if (state.budgetWizardOpen) {
     document.getElementById("wizCancelBtn").onclick = () => { state.budgetWizardOpen = false; renderTab(); };
     document.getElementById("wizSaveBtn").onclick = async () => {
-      const toInsert = [];
+      const wanted = [];
       BUDGET_ESSENTIALS.forEach((name) => {
         const val = parseFloat(document.getElementById(`wiz_ess_${BUDGET_ESSENTIALS.indexOf(name)}`).value) || 0;
-        if (val > 0) toInsert.push({ name, kind: "expense", planned_amount: val, is_necessity: true, sort_order: state.categories.length + toInsert.length });
+        if (val > 0) wanted.push({ name, planned_amount: val, is_necessity: true });
       });
       BUDGET_OPTIONALS.forEach((name) => {
         const i = BUDGET_OPTIONALS.indexOf(name);
         const checked = document.getElementById(`wiz_opt_chk_${i}`).checked;
         const val = parseFloat(document.getElementById(`wiz_opt_${i}`).value) || 0;
-        if (checked && val > 0) toInsert.push({ name, kind: "expense", planned_amount: val, is_necessity: false, sort_order: state.categories.length + toInsert.length });
+        if (checked && val > 0) wanted.push({ name, planned_amount: val, is_necessity: false });
       });
-      if (!toInsert.length) { toast("Nothing to add — fill in at least one amount.", true); return; }
-      const { data, error } = await sb.from("budget_categories").insert(toInsert).select();
-      if (error) { toast(`Save failed: ${error.message}`, true); return; }
-      state.categories.push(...data);
+      if (!wanted.length) { toast("Nothing to add — fill in at least one amount.", true); return; }
+      const existingByName = new Map(
+        state.categories.filter((c) => c.kind === "expense" && !c.is_archived).map((c) => [c.name.trim().toLowerCase(), c])
+      );
+      const toInsert = [];
+      const toUpdate = [];
+      for (const w of wanted) {
+        const existing = existingByName.get(w.name.trim().toLowerCase());
+        if (existing) toUpdate.push({ existing, w });
+        else toInsert.push({ name: w.name, kind: "expense", planned_amount: w.planned_amount, is_necessity: w.is_necessity, sort_order: state.categories.length + toInsert.length });
+      }
+      for (const { existing, w } of toUpdate) {
+        if (await updateRow("budget_categories", existing.id, { planned_amount: w.planned_amount, is_necessity: w.is_necessity })) {
+          existing.planned_amount = w.planned_amount;
+          existing.is_necessity = w.is_necessity;
+          // keep the on-screen row's own input in sync so the renderTab() below
+          // doesn't have harvestPendingEdits read its stale old value and
+          // overwrite the update we just made back in state.
+          const input = document.querySelector(`input[data-table="budget_categories"][data-id="${existing.id}"][data-field="planned_amount"]`);
+          if (input) input.value = w.planned_amount;
+        }
+      }
+      for (const row of toInsert) {
+        const r = await insertRow("budget_categories", row);
+        if (r) state.categories.push(r);
+      }
       state.budgetWizardOpen = false;
-      toast(`Added ${data.length} expense categor${data.length === 1 ? "y" : "ies"}.`);
+      const parts = [];
+      if (toInsert.length) parts.push(`added ${toInsert.length}`);
+      if (toUpdate.length) parts.push(`updated ${toUpdate.length}`);
+      toast(`Budget wizard: ${parts.join(", ")}.`);
       renderTab();
     };
   }
